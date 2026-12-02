@@ -1,3 +1,6 @@
+import asyncio
+from unittest.mock import AsyncMock, Mock
+
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
@@ -34,6 +37,11 @@ def test_nats_histograms_export_contract(monkeypatch):
         "petrosa_nats_consumer_latency_seconds",
     ):
         points = list(instruments[name].data.data_points)
+        assert tuple(points[0].explicit_bounds) == (
+            (256, 1024, 4096, 16384, 65536, 262144, 1048576)
+            if name == "petrosa_nats_message_size_bytes"
+            else (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5)
+        )
         assert {"environment", "service", "nats_subject_family"} == set(
             points[0].attributes
         )
@@ -42,3 +50,18 @@ def test_nats_histograms_export_contract(monkeypatch):
             "qa",
         }
         assert {point.attributes["environment"] for point in points} == {"qa"}
+
+
+def test_worker_records_after_processing_and_survives_metric_failure(consumer):
+    message = Mock(data=b"{}", subject="qa.market.data")
+    consumer.metrics.record_nats_message = Mock(
+        side_effect=RuntimeError("metric error")
+    )
+    consumer._process_message = AsyncMock()
+
+    async def run():
+        await consumer._message_handler((message, 0.0))
+
+    asyncio.run(run())
+    consumer._process_message.assert_awaited_once_with(message)
+    consumer.metrics.record_nats_message.assert_called_once()

@@ -17,6 +17,8 @@ OTEL_SERVICE_NAME = "realtime-strategies"
 DEPLOYMENT_TIER = os.getenv("DEPLOYMENT_TIER", "production").lower()
 if DEPLOYMENT_TIER not in {"qa", "production"}:
     raise RuntimeError("DEPLOYMENT_TIER must be qa or production")
+# The service's existing environment-facing health and logging fields use this
+# same deployment tier; ENVIRONMENT is retained as their compatibility alias.
 ENVIRONMENT = DEPLOYMENT_TIER
 LOG_LEVEL = os.getenv("LOG_LEVEL", "INFO")
 

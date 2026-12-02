@@ -476,9 +476,14 @@ class NATSConsumer:
         finally:
             payload = getattr(message, "data", b"")
             if isinstance(payload, (bytes, bytearray)):
-                self.metrics.record_nats_message(
-                    len(payload), time.perf_counter() - start_time, message.subject
-                )
+                try:
+                    self.metrics.record_nats_message(
+                        len(payload),
+                        time.perf_counter() - start_time,
+                        getattr(message, "subject", ""),
+                    )
+                except Exception as e:
+                    self.logger.error("Failed to record NATS metrics", error=str(e))
             await asyncio.sleep(0)
 
     async def _enqueue_message(self, msg) -> None:
