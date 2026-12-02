@@ -83,3 +83,41 @@ def test_worker_records_after_processing_and_survives_metric_failure(consumer):
     asyncio.run(run())
     consumer._process_message.assert_awaited_once_with(message)
     consumer.metrics.record_nats_message.assert_called_once()
+
+
+def test_enqueue_to_worker_latency_includes_queue_wait(consumer):
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    test_metrics = metrics_module.RealtimeStrategyMetrics()
+    test_metrics.meter = provider.get_meter("test")
+    test_metrics.nats_message_size_bytes = test_metrics.meter.create_histogram(
+        name="petrosa_nats_message_size_bytes",
+        unit="By",
+        explicit_bucket_boundaries_advisory=test_metrics.NATS_SIZE_BUCKETS,
+    )
+    test_metrics.nats_consumer_latency_seconds = test_metrics.meter.create_histogram(
+        name="petrosa_nats_consumer_latency_seconds",
+        unit="s",
+        explicit_bucket_boundaries_advisory=test_metrics.NATS_LATENCY_BUCKETS,
+    )
+    consumer.metrics = test_metrics
+    message = Mock(data=b"{}", subject="binance.trade")
+    consumer._process_message = AsyncMock()
+
+    async def run():
+        await consumer._enqueue_message(message)
+        await asyncio.sleep(0.02)
+        queued = await consumer._message_queue.get()
+        await consumer._message_handler(queued)
+        consumer._message_queue.task_done()
+
+    asyncio.run(run())
+    data = reader.get_metrics_data()
+    latency = next(
+        metric
+        for scope in data.resource_metrics
+        for sm in scope.scope_metrics
+        for metric in sm.metrics
+        if metric.name == "petrosa_nats_consumer_latency_seconds"
+    )
+    assert list(latency.data.data_points)[0].sum >= 0.02
