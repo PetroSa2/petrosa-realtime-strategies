@@ -1,10 +1,28 @@
 import asyncio
 from unittest.mock import AsyncMock, Mock
 
+import pytest
 from opentelemetry.sdk.metrics import MeterProvider
 from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from strategies.utils import metrics as metrics_module
+
+
+@pytest.fixture
+def consumer():
+    from strategies.core.consumer import NATSConsumer
+    from strategies.core.publisher import TradeOrderPublisher
+
+    publisher = Mock(spec=TradeOrderPublisher)
+    publisher.publish_signal = AsyncMock()
+    publisher.publish_order = AsyncMock()
+    return NATSConsumer(
+        nats_url="nats://test:4222",
+        topic="test.topic",
+        consumer_name="test-consumer",
+        consumer_group="test-group",
+        publisher=publisher,
+    )
 
 
 def test_nats_histograms_export_contract(monkeypatch):
