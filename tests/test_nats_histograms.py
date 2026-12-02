@@ -35,5 +35,13 @@ def test_nats_histograms_accept_fixed_bucket_boundaries(monkeypatch):
     for size_bytes, latency_seconds in ((1, 0.001), (1024, 0.1), (1024 * 1024, 10.0)):
         metrics.record_nats_message(size_bytes, latency_seconds, "binance.trade")
 
-    assert [call.args[0] for call in size.record.call_args_list] == [1, 1024, 1024 * 1024]
-    assert [call.args[0] for call in latency.record.call_args_list] == [0.001, 0.1, 10.0]
+    assert [call.args[0] for call in size.record.call_args_list] == [
+        1,
+        1024,
+        1024 * 1024,
+    ]
+    assert [call.args[0] for call in latency.record.call_args_list] == [
+        0.001,
+        0.1,
+        10.0,
+    ]

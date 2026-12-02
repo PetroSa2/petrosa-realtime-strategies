@@ -79,6 +79,7 @@ class RealtimeStrategyMetrics:
 
     _STREAMS = frozenset({"depth", "trade", "ticker", "mark_price", "unknown"})
     _OUTCOMES = frozenset({"processed", "invalid", "error", "skipped"})
+
     @staticmethod
     def _attributes(subject: str | None) -> dict[str, str]:
         family = "qa" if str(subject or "").startswith("qa.") else "production"
