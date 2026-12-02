@@ -12,7 +12,7 @@ def test_nats_histograms_export_contract(monkeypatch):
         "get_meter",
         provider.get_meter,
     )
-    monkeypatch.setattr(metrics_module.constants, "ENVIRONMENT", "qa")
+    monkeypatch.setattr(metrics_module.constants, "DEPLOYMENT_TIER", "qa")
 
     metrics = metrics_module.RealtimeStrategyMetrics()
     metrics.record_nats_message(1024, 0.1, "binance.trade")

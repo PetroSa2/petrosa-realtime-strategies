@@ -465,20 +465,26 @@ class NATSConsumer:
 
     async def _message_handler(self, msg) -> None:
         """Handle incoming NATS messages."""
+        start_time = msg[1] if isinstance(msg, tuple) else time.perf_counter()
+        message = msg[0] if isinstance(msg, tuple) else msg
         try:
-            await self._process_message(msg)
+            await self._process_message(message)
         except Exception as e:
             self.logger.error("Error in message handler", error=str(e))
             self.error_count += 1
             self.error_tracker.record_error()
         finally:
+            payload = getattr(message, "data", b"")
+            if isinstance(payload, (bytes, bytearray)):
+                self.metrics.record_nats_message(
+                    len(payload), time.perf_counter() - start_time, message.subject
+                )
             await asyncio.sleep(0)
 
     async def _enqueue_message(self, msg) -> None:
         """Accept messages without making the NATS reader await processing."""
-        start_time = time.perf_counter()
         try:
-            self._message_queue.put_nowait(msg)
+            self._message_queue.put_nowait((msg, time.perf_counter()))
         except asyncio.QueueFull:
             now = time.monotonic()
             if now - self._last_queue_full_warning_at >= 30:
@@ -492,14 +498,6 @@ class NATSConsumer:
             self.error_count += 1
             self.error_tracker.record_error()
             self.metrics.record_error("consumer_queue_full")
-        finally:
-            payload = getattr(msg, "data", b"")
-            size_bytes = len(payload) if isinstance(payload, (bytes, bytearray)) else 0
-            self.metrics.record_nats_message(
-                size_bytes,
-                time.perf_counter() - start_time,
-                self.topic,
-            )
 
     async def _message_worker(self) -> None:
         """Process queued messages independently from the NATS reader loop."""
