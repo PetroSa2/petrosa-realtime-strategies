@@ -476,6 +476,7 @@ class NATSConsumer:
 
     async def _enqueue_message(self, msg) -> None:
         """Accept messages without making the NATS reader await processing."""
+        start_time = time.perf_counter()
         try:
             self._message_queue.put_nowait(msg)
         except asyncio.QueueFull:
@@ -491,6 +492,14 @@ class NATSConsumer:
             self.error_count += 1
             self.error_tracker.record_error()
             self.metrics.record_error("consumer_queue_full")
+        finally:
+            payload = getattr(msg, "data", b"")
+            size_bytes = len(payload) if isinstance(payload, (bytes, bytearray)) else 0
+            self.metrics.record_nats_message(
+                size_bytes,
+                time.perf_counter() - start_time,
+                self.topic,
+            )
 
     async def _message_worker(self) -> None:
         """Process queued messages independently from the NATS reader loop."""
@@ -601,12 +610,6 @@ class NATSConsumer:
 
                     # Record NATS message processing latency
                     self.metrics.record_message_latency(processing_time, message_type)
-                    self.metrics.record_nats_message(
-                        len(msg.data),
-                        processing_time / 1000,
-                        self.topic,
-                    )
-
                     # Update processing time metrics (legacy internal tracking)
                     self._update_processing_metrics(processing_time)
 

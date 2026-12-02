@@ -1,47 +1,44 @@
-from unittest.mock import Mock
+from opentelemetry.sdk.metrics import MeterProvider
+from opentelemetry.sdk.metrics.export import InMemoryMetricReader
 
 from strategies.utils import metrics as metrics_module
 
 
-def test_nats_histograms_use_bounded_attributes(monkeypatch):
-    meter = Mock()
-    size = Mock()
-    latency = Mock()
-    meter.create_histogram.side_effect = [size, latency, Mock()]
-    monkeypatch.setattr(metrics_module, "get_meter", lambda name: meter)
+def test_nats_histograms_export_contract(monkeypatch):
+    reader = InMemoryMetricReader()
+    provider = MeterProvider(metric_readers=[reader])
+    monkeypatch.setattr(
+        metrics_module,
+        "get_meter",
+        provider.get_meter,
+    )
+    monkeypatch.setattr(metrics_module.constants, "ENVIRONMENT", "qa")
 
     metrics = metrics_module.RealtimeStrategyMetrics()
-    metrics.record_nats_message(0, 0.0, "qa.secret.account.BTCUSDT")
-
-    attributes = size.record.call_args.kwargs["attributes"]
-    assert attributes == {
-        "environment": "qa",
-        "service": "petrosa-realtime-strategies",
-        "nats_subject_family": "qa",
+    metrics.record_nats_message(1024, 0.1, "binance.trade")
+    metrics.record_nats_message(2048, 0.2, "qa.secret.trade")
+    data = reader.get_metrics_data()
+    instruments = {
+        metric.name: metric
+        for scope in data.resource_metrics
+        for sm in scope.scope_metrics
+        for metric in sm.metrics
     }
-    assert "secret" not in str(attributes)
-    assert size.record.call_args.args[0] == 0
-    assert latency.record.call_args.args[0] == 0.0
 
-
-def test_nats_histograms_accept_fixed_bucket_boundaries(monkeypatch):
-    meter = Mock()
-    size = Mock()
-    latency = Mock()
-    meter.create_histogram.side_effect = [size, latency, Mock()]
-    monkeypatch.setattr(metrics_module, "get_meter", lambda name: meter)
-
-    metrics = metrics_module.RealtimeStrategyMetrics()
-    for size_bytes, latency_seconds in ((1, 0.001), (1024, 0.1), (1024 * 1024, 10.0)):
-        metrics.record_nats_message(size_bytes, latency_seconds, "binance.trade")
-
-    assert [call.args[0] for call in size.record.call_args_list] == [
-        1,
-        1024,
-        1024 * 1024,
-    ]
-    assert [call.args[0] for call in latency.record.call_args_list] == [
-        0.001,
-        0.1,
-        10.0,
-    ]
+    assert set(instruments) >= {
+        "petrosa_nats_message_size_bytes",
+        "petrosa_nats_consumer_latency_seconds",
+    }
+    for name in (
+        "petrosa_nats_message_size_bytes",
+        "petrosa_nats_consumer_latency_seconds",
+    ):
+        points = list(instruments[name].data.data_points)
+        assert {"environment", "service", "nats_subject_family"} == set(
+            points[0].attributes
+        )
+        assert {point.attributes["nats_subject_family"] for point in points} == {
+            "production",
+            "qa",
+        }
+        assert {point.attributes["environment"] for point in points} == {"qa"}
