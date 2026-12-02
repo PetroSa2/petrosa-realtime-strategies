@@ -503,7 +503,7 @@ class NATSConsumer:
 
     async def _process_message(self, msg) -> None:
         """Process a single NATS message with trace context extraction."""
-        start_time = time.time()
+        start_time = time.perf_counter()
         processing_time = 0.0
         message_data = None
 
@@ -597,12 +597,15 @@ class NATSConsumer:
                     # Update metrics
                     self.message_count += 1
                     self.last_message_time = time.time()
-                    processing_time = (
-                        time.time() - start_time
-                    ) * 1000  # Convert to milliseconds
+                    processing_time = (time.perf_counter() - start_time) * 1000
 
                     # Record NATS message processing latency
                     self.metrics.record_message_latency(processing_time, message_type)
+                    self.metrics.record_nats_message(
+                        len(msg.data),
+                        processing_time / 1000,
+                        self.topic,
+                    )
 
                     # Update processing time metrics (legacy internal tracking)
                     self._update_processing_metrics(processing_time)

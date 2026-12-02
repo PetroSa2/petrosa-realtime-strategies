@@ -39,6 +39,17 @@ class RealtimeStrategyMetrics:
         """
         self.meter = get_meter(meter_name)
 
+        self.nats_message_size_bytes = self.meter.create_histogram(
+            name="petrosa_nats_message_size_bytes",
+            description="NATS message size at receipt",
+            unit="By",
+        )
+        self.nats_consumer_latency_seconds = self.meter.create_histogram(
+            name="petrosa_nats_consumer_latency_seconds",
+            description="NATS consumer latency through processing",
+            unit="s",
+        )
+
         self.messages_total = self.meter.create_counter(
             name="petrosa_realtime_messages_total",
             description="Realtime messages by bounded stream and outcome",
@@ -68,6 +79,23 @@ class RealtimeStrategyMetrics:
 
     _STREAMS = frozenset({"depth", "trade", "ticker", "mark_price", "unknown"})
     _OUTCOMES = frozenset({"processed", "invalid", "error", "skipped"})
+    @staticmethod
+    def _attributes(subject: str | None) -> dict[str, str]:
+        family = "qa" if str(subject or "").startswith("qa.") else "production"
+        return {
+            "environment": family,
+            "service": "petrosa-realtime-strategies",
+            "nats_subject_family": family,
+        }
+
+    def record_nats_message(
+        self, size_bytes: int, latency_seconds: float, subject: str
+    ):
+        attributes = self._attributes(subject)
+        self.nats_message_size_bytes.record(max(0, size_bytes), attributes=attributes)
+        self.nats_consumer_latency_seconds.record(
+            max(0.0, latency_seconds), attributes=attributes
+        )
 
     @classmethod
     def _stream(cls, value: str | None) -> str:
