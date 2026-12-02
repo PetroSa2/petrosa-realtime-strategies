@@ -465,19 +465,31 @@ class NATSConsumer:
 
     async def _message_handler(self, msg) -> None:
         """Handle incoming NATS messages."""
+        start_time = msg[1] if isinstance(msg, tuple) else time.perf_counter()
+        message = msg[0] if isinstance(msg, tuple) else msg
         try:
-            await self._process_message(msg)
+            await self._process_message(message)
         except Exception as e:
             self.logger.error("Error in message handler", error=str(e))
             self.error_count += 1
             self.error_tracker.record_error()
         finally:
+            payload = getattr(message, "data", b"")
+            if isinstance(payload, (bytes, bytearray)):
+                try:
+                    self.metrics.record_nats_message(
+                        len(payload),
+                        time.perf_counter() - start_time,
+                        getattr(message, "subject", ""),
+                    )
+                except Exception as e:
+                    self.logger.error("Failed to record NATS metrics", error=str(e))
             await asyncio.sleep(0)
 
     async def _enqueue_message(self, msg) -> None:
         """Accept messages without making the NATS reader await processing."""
         try:
-            self._message_queue.put_nowait(msg)
+            self._message_queue.put_nowait((msg, time.perf_counter()))
         except asyncio.QueueFull:
             now = time.monotonic()
             if now - self._last_queue_full_warning_at >= 30:
@@ -503,7 +515,7 @@ class NATSConsumer:
 
     async def _process_message(self, msg) -> None:
         """Process a single NATS message with trace context extraction."""
-        start_time = time.time()
+        start_time = time.perf_counter()
         processing_time = 0.0
         message_data = None
 
@@ -597,13 +609,10 @@ class NATSConsumer:
                     # Update metrics
                     self.message_count += 1
                     self.last_message_time = time.time()
-                    processing_time = (
-                        time.time() - start_time
-                    ) * 1000  # Convert to milliseconds
+                    processing_time = (time.perf_counter() - start_time) * 1000
 
                     # Record NATS message processing latency
                     self.metrics.record_message_latency(processing_time, message_type)
-
                     # Update processing time metrics (legacy internal tracking)
                     self._update_processing_metrics(processing_time)
 

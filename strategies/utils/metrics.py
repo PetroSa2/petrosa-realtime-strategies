@@ -14,6 +14,8 @@ from statistics import quantiles
 
 from opentelemetry import metrics
 
+import constants
+
 # Import get_meter from petrosa_otel package
 try:
     from petrosa_otel import get_meter
@@ -30,6 +32,9 @@ class RealtimeStrategyMetrics:
     Provides counters, histograms, and gauges for monitoring strategy performance.
     """
 
+    NATS_SIZE_BUCKETS = (256, 1024, 4096, 16384, 65536, 262144, 1048576)
+    NATS_LATENCY_BUCKETS = (0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5)
+
     def __init__(self, meter_name: str = "petrosa.realtime.strategies"):
         """
         Initialize metrics.
@@ -38,6 +43,19 @@ class RealtimeStrategyMetrics:
             meter_name: Name for the OpenTelemetry meter
         """
         self.meter = get_meter(meter_name)
+
+        self.nats_message_size_bytes = self.meter.create_histogram(
+            name="petrosa_nats_message_size_bytes",
+            description="NATS message size at receipt",
+            unit="By",
+            explicit_bucket_boundaries_advisory=self.NATS_SIZE_BUCKETS,
+        )
+        self.nats_consumer_latency_seconds = self.meter.create_histogram(
+            name="petrosa_nats_consumer_latency_seconds",
+            description="NATS consumer latency through processing",
+            unit="s",
+            explicit_bucket_boundaries_advisory=self.NATS_LATENCY_BUCKETS,
+        )
 
         self.messages_total = self.meter.create_counter(
             name="petrosa_realtime_messages_total",
@@ -68,6 +86,24 @@ class RealtimeStrategyMetrics:
 
     _STREAMS = frozenset({"depth", "trade", "ticker", "mark_price", "unknown"})
     _OUTCOMES = frozenset({"processed", "invalid", "error", "skipped"})
+
+    @staticmethod
+    def _attributes(subject: str | None) -> dict[str, str]:
+        family = "qa" if str(subject or "").startswith("qa.") else "production"
+        return {
+            "environment": constants.DEPLOYMENT_TIER,
+            "service": "petrosa-realtime-strategies",
+            "nats_subject_family": family,
+        }
+
+    def record_nats_message(
+        self, size_bytes: int, latency_seconds: float, subject: str
+    ):
+        attributes = self._attributes(subject)
+        self.nats_message_size_bytes.record(max(0, size_bytes), attributes=attributes)
+        self.nats_consumer_latency_seconds.record(
+            max(0.0, latency_seconds), attributes=attributes
+        )
 
     @classmethod
     def _stream(cls, value: str | None) -> str:

@@ -23,7 +23,9 @@ def test_realtime_catalog_uses_only_bounded_metric_labels(monkeypatch):
         "petrosa_realtime_messages_total"
     }
     assert {call.kwargs["name"] for call in meter.create_histogram.call_args_list} == {
-        "petrosa_realtime_lag_seconds"
+        "petrosa_realtime_lag_seconds",
+        "petrosa_nats_message_size_bytes",
+        "petrosa_nats_consumer_latency_seconds",
     }
 
 
