@@ -452,3 +452,15 @@ class TestMetricsIntegration:
         assert metrics.messages_processed is not None
         assert metrics.signals_generated is not None
         assert metrics.strategy_latency is not None
+
+
+def test_latency_samples_are_bounded_and_summary_uses_recent():
+    """#278: latency samples must not grow with traffic."""
+    metrics = RealtimeStrategyMetrics()
+    cap = metrics._MAX_LATENCY_SAMPLES
+    for _ in range(cap * 3):
+        metrics.record_strategy_latency("s", 1000.0, "BTCUSDT")
+    metrics.record_message_latency(2000.0, "trade")
+    assert len(metrics._latencies["unknown"]) == cap
+    assert len(metrics._latencies["trade"]) == 1
+    assert metrics.summary()["latency_seconds_p50"] == 1.0

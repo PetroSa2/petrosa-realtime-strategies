@@ -9,7 +9,7 @@ This module provides OpenTelemetry-based metrics for monitoring:
 """
 
 import time
-from collections import defaultdict
+from collections import defaultdict, deque
 from statistics import quantiles
 
 from opentelemetry import metrics
@@ -81,8 +81,14 @@ class RealtimeStrategyMetrics:
         self.market_metrics_processed = self.messages_total
         self._consumer_lag_value = 0.0
         self._counts: defaultdict[tuple[str, str], int] = defaultdict(int)
-        self._latencies: defaultdict[str, list[float]] = defaultdict(list)
+        # Bounded: summary() only needs a recent window. An unbounded list grew
+        # ~230 MiB/day (#278).
+        self._latencies: defaultdict[str, deque[float]] = defaultdict(
+            lambda: deque(maxlen=self._MAX_LATENCY_SAMPLES)
+        )
         self._last_summary = time.monotonic()
+
+    _MAX_LATENCY_SAMPLES = 20_000
 
     _STREAMS = frozenset({"depth", "trade", "ticker", "mark_price", "unknown"})
     _OUTCOMES = frozenset({"processed", "invalid", "error", "skipped"})
