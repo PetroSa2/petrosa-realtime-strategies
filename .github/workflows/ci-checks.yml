@@ -34,7 +34,6 @@ jobs:
     permissions:
       contents: read
     steps:
-      # yamllint disable-line rule:line-length
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262  # v4
       - name: Install uv
         run: pip install uv==0.11.24
@@ -42,5 +41,6 @@ jobs:
         run: uv lock --check
       - name: requirements.txt matches uv.lock
         run: |
-          uv export --locked --no-dev --no-emit-project --no-hashes -o requirements.txt
+          uv export --locked --no-dev --no-emit-project \
+            --no-hashes -o requirements.txt
           git diff --exit-code requirements.txt
