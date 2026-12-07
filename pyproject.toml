@@ -28,7 +28,7 @@ classifiers = [
     "Topic :: Software Development :: Libraries :: Python Modules",
     "Topic :: System :: Distributed Computing",
 ]
-requires-python = ">=3.11"
+requires-python = ">=3.11.5"  # soupsieve releases without open CVEs need 3.11.5+
 dependencies = [
     # Kept in lockstep with requirements.txt (petrosa_k8s#195/petrosa-realtime-strategies#195
     # AC6) — requirements.txt is what actually gets installed into the built image, so it is
@@ -60,7 +60,7 @@ dev = [
     # requirements-dev.txt (CI leaves bandit unpinned; matching requirements-dev.txt keeps
     # this repo internally consistent).
     "bandit==1.7.8",
-    "black==23.12.1",
+    "black==26.10.1",
     "codecov==2.1.13",
     "coverage==7.4.1",
     "flake8==7.0.0",
@@ -70,15 +70,15 @@ dev = [
     "jupyter==1.0.0",
     "locust==2.17.0",
     "mypy==1.15.0",
-    "notebook==7.0.6",
+    "notebook==7.5.6",
     "pre-commit==4.1.0",
-    "pytest==7.4.4",
-    "pytest-asyncio==0.23.5",
-    "pytest-cov==4.1.0",
-    "pytest-html==4.1.1",
-    "pytest-mock==3.12.0",
-    "pytest-timeout==2.1.0",
-    "pytest-xdist==3.5.0",
+    "pytest==9.0.3",
+    "pytest-asyncio>=0.23.5",
+    "pytest-cov>=4.1.0",
+    "pytest-html>=4.1.1",
+    "pytest-mock>=3.12.0",
+    "pytest-timeout>=2.1.0",
+    "pytest-xdist>=3.5.0",
     "ruff==0.9.9",
     "sphinx==7.2.6",
     "sphinx-rtd-theme==1.3.0",
