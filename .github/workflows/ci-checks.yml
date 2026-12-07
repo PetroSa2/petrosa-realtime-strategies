@@ -11,7 +11,7 @@ on:
 jobs:
   pipeline:
     name: CI Pipeline
-    uses: PetroSa2/petrosa-shared-workflows/.github/workflows/ci-pipeline.yml@7a2c990db8bf18394ca8f104694092c16f86349a  # yamllint disable-line rule:line-length
+    uses: PetroSa2/petrosa-shared-workflows/.github/workflows/ci-pipeline.yml@de43700605ba6e06f28d0f1180d697b4e54f36e6  # yamllint disable-line rule:line-length
     with:
       service-name: 'realtime-strategies'
       image-name: 'yurisa2/petrosa-realtime-strategies'
@@ -25,4 +25,5 @@ jobs:
       # narrower ratchet that would need repeated manual bumps as coverage
       # naturally grows.
       coverage-threshold: '40'
+      mypy-ratchet: true
     secrets: inherit
