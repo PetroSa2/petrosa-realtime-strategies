@@ -23,14 +23,17 @@ RUN apk add --no-cache \
     musl-dev \
     libffi-dev
 
+# uv installs the locked runtime dependencies (petrosa_k8s#1646)
+COPY --from=ghcr.io/astral-sh/uv:0.11.24 /uv /bin/uv
+
 # Create virtual environment
 RUN python -m venv /opt/venv
-ENV PATH="/opt/venv/bin:$PATH"
+ENV PATH="/opt/venv/bin:$PATH" \
+    UV_PROJECT_ENVIRONMENT=/opt/venv
 
-# Copy and install requirements
-COPY requirements.txt .
-RUN pip install --upgrade pip && \
-    pip install -r requirements.txt
+# Install runtime dependencies exactly as pinned in uv.lock
+COPY pyproject.toml uv.lock ./
+RUN uv sync --locked --no-dev --no-install-project
 
 # Final production stage
 FROM python:3.11-alpine AS production
