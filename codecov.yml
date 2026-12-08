@@ -17,7 +17,7 @@ coverage:
         # `make test`, same run) shows at 100% hits -- a Codecov diff-view
         # artifact on multi-line statements, not a real test gap. The
         # project's real, enforced coverage gate is `make test` /
-        # `make pipeline`'s --cov-fail-under=78 (see Makefile
+        # `make pipeline`'s --cov-fail-under=40 (see Makefile
         # COVERAGE_THRESHOLD); that stays a hard gate. `codecov/patch` was
         # never a required branch-protection context (only
         # "CI Pipeline / Pipeline" is), so this just makes Codecov's own
