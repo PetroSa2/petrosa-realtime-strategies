@@ -17,7 +17,7 @@ NC := \033[0m # No Color
 
 # Variables (customize per service)
 PYTHON := python3
-COVERAGE_THRESHOLD := 78  # Updated: 78.00% achieved (12.00% from 90% target)
+COVERAGE_THRESHOLD := 40  # Canonical floor (umbrella AGENTS.md section 4); matches CI
 IMAGE_NAME := petrosa-realtime-strategies
 NAMESPACE := petrosa-apps
 
@@ -237,4 +237,3 @@ cleanup-docs: ## Archive temporary documentation files
 
 validate-docs: ## Validate documentation naming standards
 	@bash -c 'temp_docs=$$(find docs/ -maxdepth 1 -type f -regex ".*_\(SUMMARY\|FIX\|COMPLETE\|STATUS\)\.md$$" || true) && if [ -n "$$temp_docs" ]; then echo "❌ Found temporary docs in root:" && echo "$$temp_docs" && exit 1; else echo "✅ Documentation standards OK"; fi'
-
