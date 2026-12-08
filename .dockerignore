@@ -1,0 +1,21 @@
+# Keep the build context (and the COPY . . layer) free of dev and secret files.
+.git
+.github
+.gitignore
+.serena
+.venv
+venv
+tests/
+docs/
+.env*
+*.pem
+*.key
+__pycache__
+*.py[cod]
+.pytest_cache
+.ruff_cache
+.mypy_cache
+.coverage
+coverage*
+htmlcov
+*.log
