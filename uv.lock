@@ -927,6 +927,19 @@ wheels = [
 ]
 
 [[package]]
+name = "detect-secrets"
+version = "1.4.0"
+source = { registry = "https://pypi.org/simple" }
+dependencies = [
+    { name = "pyyaml" },
+    { name = "requests" },
+]
+sdist = { url = "https://files.pythonhosted.org/packages/f1/55/292f9ce52bba7f3df0a9cde65dabf458d3aeec6a63bf737e5a5fa9fe6d31/detect_secrets-1.4.0.tar.gz", hash = "sha256:d56787e339758cef48c9ccd6692f7a094b9963c979c9813580b0169e41132833", size = 94954, upload-time = "2022-10-04T19:56:29.992Z" }
+wheels = [
+    { url = "https://files.pythonhosted.org/packages/eb/7c/62598477d038f9411d273cec69be35f7b9d607f002a16098f488c0474d77/detect_secrets-1.4.0-py3-none-any.whl", hash = "sha256:d08ecabeee8b68c0acb0e8a354fb98d822a653f6ed05e520cead4c6fc1fc02cd", size = 116331, upload-time = "2022-10-04T19:56:27.926Z" },
+]
+
+[[package]]
 name = "distlib"
 version = "0.4.4"
 source = { registry = "https://pypi.org/simple" }
@@ -3188,6 +3201,7 @@ dev = [
     { name = "black" },
     { name = "codecov" },
     { name = "coverage" },
+    { name = "detect-secrets" },
     { name = "factory-boy" },
     { name = "flake8" },
     { name = "ipdb" },
@@ -3236,6 +3250,7 @@ requires-dist = [
     { name = "black", marker = "extra == 'dev'", specifier = "==26.10.1" },
     { name = "codecov", marker = "extra == 'dev'", specifier = "==2.1.13" },
     { name = "coverage", marker = "extra == 'dev'", specifier = "==7.4.1" },
+    { name = "detect-secrets", marker = "extra == 'dev'", specifier = "==1.4.0" },
     { name = "factory-boy", marker = "extra == 'dev'", specifier = ">=3.3.0" },
     { name = "factory-boy", marker = "extra == 'test'", specifier = ">=3.3.0" },
     { name = "fastapi", specifier = ">=0.110.0" },
