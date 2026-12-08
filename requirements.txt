@@ -77,14 +77,29 @@ opentelemetry-api==1.46.1
     #   opentelemetry-exporter-otlp-proto-grpc
     #   opentelemetry-exporter-otlp-proto-http
     #   opentelemetry-instrumentation
+    #   opentelemetry-instrumentation-aiohttp-client
+    #   opentelemetry-instrumentation-aiohttp-server
     #   opentelemetry-instrumentation-asgi
+    #   opentelemetry-instrumentation-asyncio
+    #   opentelemetry-instrumentation-click
     #   opentelemetry-instrumentation-dbapi
+    #   opentelemetry-instrumentation-exceptions
     #   opentelemetry-instrumentation-fastapi
+    #   opentelemetry-instrumentation-grpc
+    #   opentelemetry-instrumentation-httpx
     #   opentelemetry-instrumentation-logging
     #   opentelemetry-instrumentation-pymongo
     #   opentelemetry-instrumentation-pymysql
     #   opentelemetry-instrumentation-requests
+    #   opentelemetry-instrumentation-sqlite3
+    #   opentelemetry-instrumentation-starlette
+    #   opentelemetry-instrumentation-structlog
+    #   opentelemetry-instrumentation-system-metrics
+    #   opentelemetry-instrumentation-threading
+    #   opentelemetry-instrumentation-tortoiseorm
+    #   opentelemetry-instrumentation-urllib
     #   opentelemetry-instrumentation-urllib3
+    #   opentelemetry-instrumentation-wsgi
     #   opentelemetry-sdk
     #   opentelemetry-semantic-conventions
     #   petrosa-otel
@@ -105,20 +120,53 @@ opentelemetry-exporter-otlp-proto-http==1.46.1
     # via petrosa-otel
 opentelemetry-instrumentation==0.67b1
     # via
+    #   opentelemetry-instrumentation-aiohttp-client
+    #   opentelemetry-instrumentation-aiohttp-server
     #   opentelemetry-instrumentation-asgi
+    #   opentelemetry-instrumentation-asyncio
+    #   opentelemetry-instrumentation-click
     #   opentelemetry-instrumentation-dbapi
+    #   opentelemetry-instrumentation-exceptions
     #   opentelemetry-instrumentation-fastapi
+    #   opentelemetry-instrumentation-grpc
+    #   opentelemetry-instrumentation-httpx
     #   opentelemetry-instrumentation-logging
     #   opentelemetry-instrumentation-pymongo
     #   opentelemetry-instrumentation-pymysql
     #   opentelemetry-instrumentation-requests
+    #   opentelemetry-instrumentation-sqlite3
+    #   opentelemetry-instrumentation-starlette
+    #   opentelemetry-instrumentation-structlog
+    #   opentelemetry-instrumentation-system-metrics
+    #   opentelemetry-instrumentation-threading
+    #   opentelemetry-instrumentation-tortoiseorm
+    #   opentelemetry-instrumentation-urllib
     #   opentelemetry-instrumentation-urllib3
+    #   opentelemetry-instrumentation-wsgi
+opentelemetry-instrumentation-aiohttp-client==0.67b1
+    # via petrosa-realtime-strategies
+opentelemetry-instrumentation-aiohttp-server==0.67b1
+    # via petrosa-realtime-strategies
 opentelemetry-instrumentation-asgi==0.67b1
-    # via opentelemetry-instrumentation-fastapi
+    # via
+    #   opentelemetry-instrumentation-fastapi
+    #   opentelemetry-instrumentation-starlette
+opentelemetry-instrumentation-asyncio==0.67b1
+    # via petrosa-realtime-strategies
+opentelemetry-instrumentation-click==0.67b1
+    # via petrosa-realtime-strategies
 opentelemetry-instrumentation-dbapi==0.67b1
-    # via opentelemetry-instrumentation-pymysql
+    # via
+    #   opentelemetry-instrumentation-pymysql
+    #   opentelemetry-instrumentation-sqlite3
+opentelemetry-instrumentation-exceptions==0.67b1
+    # via petrosa-realtime-strategies
 opentelemetry-instrumentation-fastapi==0.67b1
     # via petrosa-otel
+opentelemetry-instrumentation-grpc==0.67b1
+    # via petrosa-realtime-strategies
+opentelemetry-instrumentation-httpx==0.67b1
+    # via petrosa-realtime-strategies
 opentelemetry-instrumentation-logging==0.67b1
     # via petrosa-otel
 opentelemetry-instrumentation-pymongo==0.67b1
@@ -127,8 +175,24 @@ opentelemetry-instrumentation-pymysql==0.67b1
     # via petrosa-otel
 opentelemetry-instrumentation-requests==0.67b1
     # via petrosa-otel
+opentelemetry-instrumentation-sqlite3==0.67b1
+    # via petrosa-realtime-strategies
+opentelemetry-instrumentation-starlette==0.67b1
+    # via petrosa-realtime-strategies
+opentelemetry-instrumentation-structlog==0.67b1
+    # via petrosa-realtime-strategies
+opentelemetry-instrumentation-system-metrics==0.67b1
+    # via petrosa-realtime-strategies
+opentelemetry-instrumentation-threading==0.67b1
+    # via petrosa-realtime-strategies
+opentelemetry-instrumentation-tortoiseorm==0.67b1
+    # via petrosa-realtime-strategies
+opentelemetry-instrumentation-urllib==0.67b1
+    # via petrosa-realtime-strategies
 opentelemetry-instrumentation-urllib3==0.67b1
     # via petrosa-otel
+opentelemetry-instrumentation-wsgi==0.67b1
+    # via petrosa-realtime-strategies
 opentelemetry-proto==1.46.1
     # via
     #   opentelemetry-exporter-otlp-proto-common
@@ -144,20 +208,39 @@ opentelemetry-sdk==1.46.1
 opentelemetry-semantic-conventions==0.67b1
     # via
     #   opentelemetry-instrumentation
+    #   opentelemetry-instrumentation-aiohttp-client
+    #   opentelemetry-instrumentation-aiohttp-server
     #   opentelemetry-instrumentation-asgi
+    #   opentelemetry-instrumentation-asyncio
+    #   opentelemetry-instrumentation-click
     #   opentelemetry-instrumentation-dbapi
+    #   opentelemetry-instrumentation-exceptions
     #   opentelemetry-instrumentation-fastapi
+    #   opentelemetry-instrumentation-grpc
+    #   opentelemetry-instrumentation-httpx
     #   opentelemetry-instrumentation-logging
     #   opentelemetry-instrumentation-pymongo
     #   opentelemetry-instrumentation-requests
+    #   opentelemetry-instrumentation-starlette
+    #   opentelemetry-instrumentation-structlog
+    #   opentelemetry-instrumentation-system-metrics
+    #   opentelemetry-instrumentation-tortoiseorm
+    #   opentelemetry-instrumentation-urllib
     #   opentelemetry-instrumentation-urllib3
+    #   opentelemetry-instrumentation-wsgi
     #   opentelemetry-sdk
 opentelemetry-util-http==0.67b1
     # via
+    #   opentelemetry-instrumentation-aiohttp-client
+    #   opentelemetry-instrumentation-aiohttp-server
     #   opentelemetry-instrumentation-asgi
     #   opentelemetry-instrumentation-fastapi
+    #   opentelemetry-instrumentation-httpx
     #   opentelemetry-instrumentation-requests
+    #   opentelemetry-instrumentation-starlette
+    #   opentelemetry-instrumentation-urllib
     #   opentelemetry-instrumentation-urllib3
+    #   opentelemetry-instrumentation-wsgi
 packaging==26.4
     # via opentelemetry-instrumentation
 petrosa-otel==1.2.1
@@ -173,7 +256,9 @@ protobuf==7.36.2
     #   googleapis-common-protos
     #   opentelemetry-proto
 psutil==7.2.2
-    # via petrosa-realtime-strategies
+    # via
+    #   opentelemetry-instrumentation-system-metrics
+    #   petrosa-realtime-strategies
 pydantic==2.14.4
     # via
     #   fastapi
@@ -233,7 +318,14 @@ uvicorn==0.56.0
 wrapt==2.5.2
     # via
     #   opentelemetry-instrumentation
+    #   opentelemetry-instrumentation-aiohttp-client
+    #   opentelemetry-instrumentation-aiohttp-server
+    #   opentelemetry-instrumentation-asyncio
+    #   opentelemetry-instrumentation-click
     #   opentelemetry-instrumentation-dbapi
+    #   opentelemetry-instrumentation-grpc
+    #   opentelemetry-instrumentation-httpx
+    #   opentelemetry-instrumentation-threading
     #   opentelemetry-instrumentation-urllib3
 yarl==1.25.1
     # via aiohttp

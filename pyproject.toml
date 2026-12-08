@@ -50,6 +50,23 @@ dependencies = [
     "uvicorn>=0.24.0",
     "psutil>=5.9.0",
     "starlette>=0.37.0",
+    # Instrumentations that `opentelemetry-bootstrap -a install` used to add at
+    # image build time; locked so the image keeps them (petrosa_k8s#1646).
+    "opentelemetry-instrumentation-aiohttp-client==0.67b1",
+    "opentelemetry-instrumentation-aiohttp-server==0.67b1",
+    "opentelemetry-instrumentation-asyncio==0.67b1",
+    "opentelemetry-instrumentation-click==0.67b1",
+    "opentelemetry-instrumentation-exceptions==0.67b1",
+    "opentelemetry-instrumentation-grpc==0.67b1",
+    "opentelemetry-instrumentation-httpx==0.67b1",
+    "opentelemetry-instrumentation-sqlite3==0.67b1",
+    "opentelemetry-instrumentation-starlette==0.67b1",
+    "opentelemetry-instrumentation-structlog==0.67b1",
+    "opentelemetry-instrumentation-system-metrics==0.67b1",
+    "opentelemetry-instrumentation-threading==0.67b1",
+    "opentelemetry-instrumentation-tortoiseorm==0.67b1",
+    "opentelemetry-instrumentation-urllib==0.67b1",
+    "opentelemetry-instrumentation-wsgi==0.67b1",
 ]
 
 [project.optional-dependencies]
