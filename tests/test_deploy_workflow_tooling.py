@@ -162,3 +162,38 @@ def test_the_dockerfile_and_dependency_files_are_image_inputs() -> None:
     patterns = _image_filter()
     for path in ("Dockerfile", "requirements.txt", "uv.lock", "pyproject.toml"):
         assert _is_image(path, patterns), path
+
+
+def test_every_image_push_is_followed_by_the_guard_step():
+    """Every pushed image gets only a candidate tag, and the guard promotes the version tag (shared-workflows#39)."""
+    import yaml
+
+    root = next(
+        p
+        for p in Path(__file__).resolve().parents
+        if (p / ".github" / "workflows" / "deploy.yml").exists()
+    )
+    deploy = yaml.safe_load((root / ".github" / "workflows" / "deploy.yml").read_text())
+    pins = "PetroSa2/petrosa-shared-workflows/.github/actions/guard-image-tag@"
+    pushes = 0
+    for job in deploy["jobs"].values():
+        steps = job.get("steps", [])
+        for index, step in enumerate(steps):
+            if "docker/build-push-action" not in step.get("uses", ""):
+                continue
+            if step["with"].get("push") is not True:
+                continue
+            pushes += 1
+            tags = str(step["with"]["tags"])
+            assert "candidate-${{ github.run_id }}-${{ github.run_attempt }}" in tags
+            assert "steps.version.outputs.version" not in tags
+            assert "steps.meta.outputs.tags" not in tags
+            guard = steps[index + 1]
+            assert guard["uses"].startswith(pins)
+            assert len(guard["uses"].split("@")[1]) == 40
+            assert guard["with"]["target-tag"] == "${{ steps.version.outputs.version }}"
+            assert guard["with"]["candidate-tag"].startswith("candidate-")
+            assert "if" not in guard
+            assert "continue-on-error" not in guard
+            assert job["concurrency"]["cancel-in-progress"] is False
+    assert pushes >= 1
