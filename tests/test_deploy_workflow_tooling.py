@@ -4,6 +4,7 @@ import re
 from pathlib import Path
 from typing import Any
 
+import pytest
 import yaml
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -164,16 +165,25 @@ def test_the_dockerfile_and_dependency_files_are_image_inputs() -> None:
         assert _is_image(path, patterns), path
 
 
-def test_every_image_push_is_followed_by_the_guard_step() -> None:
+@pytest.mark.parametrize(
+    ("workflow", "version_ref"),
+    [
+        ("deploy.yml", "${{ steps.version.outputs.version }}"),
+        ("manual-deploy.yml", "${{ steps.bump_version.outputs.new_version }}"),
+    ],
+)
+def test_every_image_push_is_followed_by_the_guard_step(
+    workflow: str, version_ref: str
+) -> None:
     """Every pushed image gets only a candidate tag, and the guard promotes the version tag (shared-workflows#39)."""
     import yaml
 
     root = next(
         p
         for p in Path(__file__).resolve().parents
-        if (p / ".github" / "workflows" / "deploy.yml").exists()
+        if (p / ".github" / "workflows" / workflow).exists()
     )
-    deploy = yaml.safe_load((root / ".github" / "workflows" / "deploy.yml").read_text())
+    deploy = yaml.safe_load((root / ".github" / "workflows" / workflow).read_text())
     pins = "PetroSa2/petrosa-shared-workflows/.github/actions/guard-image-tag@"
     pushes = 0
     for job in deploy["jobs"].values():
@@ -187,11 +197,13 @@ def test_every_image_push_is_followed_by_the_guard_step() -> None:
             tags = str(step["with"]["tags"])
             assert "candidate-${{ github.run_id }}-${{ github.run_attempt }}" in tags
             assert "steps.version.outputs.version" not in tags
+            assert "steps.bump_version.outputs.new_version" not in tags
             assert "steps.meta.outputs.tags" not in tags
+            assert ":latest" not in tags
             guard = steps[index + 1]
             assert guard["uses"].startswith(pins)
             assert len(guard["uses"].split("@")[1]) == 40
-            assert guard["with"]["target-tag"] == "${{ steps.version.outputs.version }}"
+            assert guard["with"]["target-tag"] == version_ref
             assert guard["with"]["candidate-tag"].startswith("candidate-")
             assert "if" not in guard
             assert "continue-on-error" not in guard
