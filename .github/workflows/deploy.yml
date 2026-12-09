@@ -69,6 +69,10 @@ jobs:
     name: Build & Push
     needs: create-release
     runs-on: ubuntu-latest
+    # A release is never cancelled; only re-runs of the same version are serialized.
+    concurrency:
+      group: petrosa-realtime-strategies-image-${{ needs.create-release.outputs.version }}
+      cancel-in-progress: false
     permissions:
       contents: read
       packages: write
@@ -109,7 +113,7 @@ jobs:
         context: .
         platforms: linux/amd64
         push: true
-        tags: ${{ steps.meta.outputs.tags }}
+        tags: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-realtime-strategies:candidate-${{ github.run_id }}-${{ github.run_attempt }}
         labels: ${{ steps.meta.outputs.labels }}
         cache-from: type=gha
         cache-to: type=gha,mode=max
@@ -117,6 +121,14 @@ jobs:
           VERSION=${{ steps.version.outputs.version }}
           COMMIT_SHA=${{ github.sha }}
           BUILD_DATE=${{ steps.meta.outputs.date }}
+    - name: Guard and promote release image tag
+      uses: PetroSa2/petrosa-shared-workflows/.github/actions/guard-image-tag@9ceb293b5c72b83ac43193a247c547aab535faa3
+      with:
+        image: ${{ secrets.DOCKERHUB_USERNAME }}/petrosa-realtime-strategies
+        candidate-tag: candidate-${{ github.run_id }}-${{ github.run_attempt }}
+        target-tag: ${{ steps.version.outputs.version }}
+        registry-username: ${{ secrets.DOCKERHUB_USERNAME }}
+        registry-token: ${{ secrets.DOCKERHUB_TOKEN }}
 
   gitops-update:
     name: GitOps Update
