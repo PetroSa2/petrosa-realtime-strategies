@@ -80,6 +80,7 @@ dev = [
     "black==26.10.1",
     "codecov==2.1.13",
     "coverage==7.4.1",
+    "detect-secrets==1.4.0",
     "flake8==7.0.0",
     "ipdb==0.13.13",
     "ipython==8.18.1",
