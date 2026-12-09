@@ -164,7 +164,7 @@ def test_the_dockerfile_and_dependency_files_are_image_inputs() -> None:
         assert _is_image(path, patterns), path
 
 
-def test_every_image_push_is_followed_by_the_guard_step():
+def test_every_image_push_is_followed_by_the_guard_step() -> None:
     """Every pushed image gets only a candidate tag, and the guard promotes the version tag (shared-workflows#39)."""
     import yaml
 
