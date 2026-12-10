@@ -579,7 +579,7 @@ class DataManagerClient:
             # Use the internal _client which handles base_url and auth
             response = await self._client.post(url, json=payload, params=params)
 
-            return response is not None
+            return isinstance(response, dict) and response.get("success") is True
         except Exception as e:
             self._logger.error(f"Failed to rollback config via Data Manager: {e}")
             return False

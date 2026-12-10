@@ -1,0 +1,207 @@
+"""Failures must not be reported as success (#302)."""
+
+from datetime import UTC, datetime
+from unittest.mock import AsyncMock, Mock
+
+import pytest
+
+from strategies.core.consumer import NATSConsumer, SignalPublishError
+from strategies.models.signals import (
+    Signal,
+    SignalAction,
+    SignalConfidence,
+    SignalType,
+)
+from strategies.services.config_manager import StrategyConfigManager
+from strategies.services.data_manager_client import DataManagerClient
+from strategies.utils.metrics import MetricsContext
+
+
+def _signal(name="s"):
+    return Signal(
+        symbol="BTCUSDT",
+        signal_type=SignalType.BUY,
+        signal_action=SignalAction.OPEN_LONG,
+        confidence=SignalConfidence.HIGH,
+        confidence_score=0.85,
+        price=50000.0,
+        strategy_name=name,
+        signal_id=f"id-{name}",
+    )
+
+
+# --- rollback response check -------------------------------------------------
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "body,expected",
+    [
+        ({"success": True}, True),
+        ({"success": False}, False),
+        ({}, False),
+        (None, False),
+        ({"success": "true"}, False),
+    ],
+)
+async def test_rollback_requires_explicit_success(body, expected):
+    client = object.__new__(DataManagerClient)
+    client._logger = Mock()
+    client._client = Mock(post=AsyncMock(return_value=body))
+    assert await client.rollback_strategy_config("s1", "me", 1, "why") is expected
+
+
+@pytest.mark.asyncio
+async def test_rollback_exception_is_false():
+    client = object.__new__(DataManagerClient)
+    client._logger = Mock()
+    client._client = Mock(post=AsyncMock(side_effect=RuntimeError("500")))
+    assert await client.rollback_strategy_config("s1", "me", 1, "why") is False
+
+
+# --- publish failures --------------------------------------------------------
+
+
+@pytest.fixture
+def consumer():
+    publisher = Mock()
+    publisher.publish_signal = AsyncMock(side_effect=RuntimeError("nats down"))
+    c = NATSConsumer(
+        nats_url="nats://test:4222",
+        topic="t",
+        consumer_name="c",
+        consumer_group="g",
+        publisher=publisher,
+    )
+    c.metrics = Mock()
+    return c
+
+
+@pytest.mark.asyncio
+async def test_market_logic_publish_failure_is_raised(consumer):
+    with pytest.raises(SignalPublishError):
+        await consumer._publish_market_logic_signals([_signal("a"), _signal("b")])
+    # every signal was still attempted
+    assert consumer.publisher.publish_signal.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_microstructure_publish_failure_is_raised_and_marked(consumer):
+    consumer._apply_dynamic_config = AsyncMock(return_value=True)
+    strategy = Mock()
+    strategy.analyze = Mock(return_value=_signal())
+    consumer.microstructure_strategies = {"spread_liquidity": strategy}
+    with pytest.raises(SignalPublishError):
+        await consumer._process_microstructure_strategies("BTCUSDT", [], [])
+    consumer.metrics.record_strategy_execution.assert_called_with(
+        "spread_liquidity", "failure", "BTCUSDT"
+    )
+
+
+@pytest.mark.asyncio
+async def test_publish_failure_reaches_message_error_counter(consumer):
+    consumer._process_market_logic_strategies = AsyncMock(
+        side_effect=SignalPublishError("x")
+    )
+    market_data = Mock(is_depth=False, is_trade=True)
+    consumer._process_trade_data = AsyncMock()
+    with pytest.raises(SignalPublishError):
+        await consumer._process_market_data(market_data)
+
+
+def test_metrics_context_failure_flag_beats_no_signal():
+    metrics = Mock()
+    with MetricsContext("s", "BTCUSDT", metrics) as ctx:
+        ctx.record_failure()
+    metrics.record_strategy_execution.assert_called_with("s", "failure", "BTCUSDT")
+
+
+# --- audit failures ----------------------------------------------------------
+
+
+def _manager(existing, audit):
+    mongo = AsyncMock()
+    mongo.is_connected = True
+    mongo.get_global_config.return_value = existing
+    mongo.upsert_global_config.return_value = "id"
+    mongo.delete_global_config.return_value = True
+    mongo.create_audit_record.return_value = audit
+    return StrategyConfigManager(mongodb_client=mongo, cache_ttl_seconds=60), mongo
+
+
+@pytest.mark.asyncio
+async def test_set_config_create_audit_failure_deletes_new_config():
+    manager, mongo = _manager(None, None)
+    ok, cfg, errors = await manager.set_config(
+        "iceberg_detector", {"enabled": True}, "me"
+    )
+    assert (ok, cfg) == (False, None)
+    assert errors
+    mongo.delete_global_config.assert_awaited_once_with("iceberg_detector")
+
+
+@pytest.mark.asyncio
+async def test_set_config_update_audit_failure_restores_previous():
+    existing = {
+        "version": 2,
+        "parameters": {"enabled": False},
+        "metadata": {"reason": "old"},
+        "created_at": datetime.now(UTC),
+    }
+    manager, mongo = _manager(existing, None)
+    ok, _, errors = await manager.set_config(
+        "iceberg_detector", {"enabled": True}, "me"
+    )
+    assert ok is False
+    assert errors
+    last = mongo.upsert_global_config.await_args_list[-1]
+    assert last.args[1] == {"enabled": False}
+
+
+@pytest.mark.asyncio
+async def test_delete_config_audit_failure_restores_and_fails():
+    existing = {"version": 1, "parameters": {"enabled": True}, "metadata": {}}
+    manager, mongo = _manager(existing, None)
+    ok, errors = await manager.delete_config("iceberg_detector", "me")
+    assert ok is False
+    assert errors
+    mongo.upsert_global_config.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_compensation_failure_still_returns_failure():
+    manager, mongo = _manager(None, None)
+    mongo.delete_global_config.return_value = False
+    ok, _, _ = await manager.set_config("iceberg_detector", {"enabled": True}, "me")
+    assert ok is False
+
+
+@pytest.mark.asyncio
+async def test_audit_success_still_succeeds():
+    manager, _ = _manager(None, "audit-1")
+    ok, cfg, errors = await manager.set_config(
+        "iceberg_detector", {"enabled": True}, "me"
+    )
+    assert ok is True
+    assert cfg is not None
+    assert errors == []
+
+
+# --- lifecycle expiry --------------------------------------------------------
+
+
+@pytest.mark.asyncio
+async def test_expired_pause_not_reported_running_when_persist_fails():
+    mongo = AsyncMock()
+    mongo.is_connected = True
+    pause = {
+        "state": "paused",
+        "reason": "CIO_PAUSE: x",
+        "changed_at": datetime(2020, 1, 1, tzinfo=UTC),
+        "expires_at": datetime(2020, 1, 1, 0, 30, tzinfo=UTC),
+    }
+    mongo.get_lifecycle_state.return_value = dict(pause)
+    mongo.upsert_lifecycle_state.return_value = None
+    manager = StrategyConfigManager(mongo)
+    result = await manager._resume_expired_lifecycle("iceberg_detector", dict(pause))
+    assert result["state"] == "paused"
