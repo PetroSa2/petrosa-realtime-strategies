@@ -22,9 +22,13 @@ from opentelemetry import trace
 import constants
 from strategies.models.market_data import MarketDataMessage
 from strategies.models.signals import Signal, SignalAction, SignalConfidence, SignalType
+from strategies.utils.bounded_state import STRATEGY_STATE_ENTRIES, set_bounded
 
 # OpenTelemetry tracer for manual spans
 tracer = trace.get_tracer(__name__)
+
+# Hard cap on distinct keys in price_cache and spread_history (#278).
+MAX_CACHE_ENTRIES = 500
 
 
 class CrossExchangeSpreadStrategy:
@@ -144,12 +148,22 @@ class CrossExchangeSpreadStrategy:
 
         if price:
             cache_key = f"binance_{symbol}"
-            self.price_cache[cache_key] = {
-                "price": price,
-                "timestamp": current_time,
-                "exchange": "binance",
-                "symbol": symbol,
-            }
+            self._cache_price(
+                cache_key,
+                {
+                    "price": price,
+                    "timestamp": current_time,
+                    "exchange": "binance",
+                    "symbol": symbol,
+                },
+            )
+
+    def _cache_price(self, key: str, entry: dict[str, Any]) -> None:
+        """Single bounded write path for price_cache, keeps the gauge current."""
+        set_bounded(self.price_cache, key, entry, MAX_CACHE_ENTRIES)
+        STRATEGY_STATE_ENTRIES.labels(structure="cross_exchange_price_cache").set(
+            len(self.price_cache)
+        )
 
     def _get_session(self) -> aiohttp.ClientSession:
         """Lazily create (or reuse) the shared HTTP session for external exchanges.
@@ -218,12 +232,15 @@ class CrossExchangeSpreadStrategy:
                         if "data" in data and "rates" in data["data"]:
                             btc_price = float(data["data"]["rates"].get("USD", 0))
                             if btc_price > 0:
-                                self.price_cache["coinbase_BTCUSDT"] = {
-                                    "price": btc_price,
-                                    "timestamp": current_time,
-                                    "exchange": "coinbase",
-                                    "symbol": "BTCUSDT",
-                                }
+                                self._cache_price(
+                                    "coinbase_BTCUSDT",
+                                    {
+                                        "price": btc_price,
+                                        "timestamp": current_time,
+                                        "exchange": "coinbase",
+                                        "symbol": "BTCUSDT",
+                                    },
+                                )
 
             elif exchange == "kraken":
                 # Kraken API (simplified)
@@ -235,12 +252,15 @@ class CrossExchangeSpreadStrategy:
                             ticker_data = data["result"]["XXBTZUSD"]
                             if "c" in ticker_data and len(ticker_data["c"]) > 0:
                                 btc_price = float(ticker_data["c"][0])  # Current price
-                                self.price_cache["kraken_BTCUSDT"] = {
-                                    "price": btc_price,
-                                    "timestamp": current_time,
-                                    "exchange": "kraken",
-                                    "symbol": "BTCUSDT",
-                                }
+                                self._cache_price(
+                                    "kraken_BTCUSDT",
+                                    {
+                                        "price": btc_price,
+                                        "timestamp": current_time,
+                                        "exchange": "kraken",
+                                        "symbol": "BTCUSDT",
+                                    },
+                                )
 
         except Exception as e:
             self.logger.error(f"Error fetching {exchange} prices", error=str(e))
@@ -384,9 +404,6 @@ class CrossExchangeSpreadStrategy:
         lowest_exchange: str,
     ) -> None:
         """Update spread history for trend analysis."""
-        if symbol not in self.spread_history:
-            self.spread_history[symbol] = []
-
         current_time = time.time()
         spread_entry = {
             "timestamp": current_time,
@@ -395,15 +412,18 @@ class CrossExchangeSpreadStrategy:
             "lowest_exchange": lowest_exchange,
         }
 
-        self.spread_history[symbol].append(spread_entry)
-
-        # Keep only recent history (1 hour)
+        # Keep only recent history (1 hour); the symbol count is capped too.
         cutoff_time = current_time - 3600
-        self.spread_history[symbol] = [
+        entries = [
             entry
-            for entry in self.spread_history[symbol]
+            for entry in self.spread_history.get(symbol, [])
             if entry["timestamp"] > cutoff_time
         ]
+        entries.append(spread_entry)
+        set_bounded(self.spread_history, symbol, entries, MAX_CACHE_ENTRIES)
+        STRATEGY_STATE_ENTRIES.labels(structure="cross_exchange_spread_history").set(
+            len(self.spread_history)
+        )
 
     def _should_generate_signal(self, signal_key: str) -> bool:
         """

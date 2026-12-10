@@ -24,6 +24,7 @@ from opentelemetry import trace
 import constants
 from strategies.models.market_data import MarketDataMessage
 from strategies.models.signals import Signal, SignalAction, SignalConfidence, SignalType
+from strategies.utils.bounded_state import STRATEGY_STATE_ENTRIES
 
 # Histories are kept sorted by "timestamp" so pruning and window lookups are
 # O(log n) bisects instead of full-list rebuilds on every message. Before this,
@@ -85,6 +86,12 @@ class _TimeSeries:
         if index:
             del self.ts[:index]
             del self.val[:index]
+
+
+# Hard cap on distinct symbols kept in price_history (#278).
+MAX_PRICE_SYMBOLS = 200
+# Inputs of _calculate_btc_dominance; never evicted.
+PROTECTED_SYMBOLS = frozenset({"BTCUSDT", "ETHUSDT", "BNBUSDT"})
 
 
 class _PriceHistory(dict[str, _TimeSeries]):
@@ -231,7 +238,20 @@ class BitcoinDominanceStrategy:
         current_time = time.time()
 
         if symbol not in self.price_history:
+            # Evict the oldest non-input symbol; the dominance calculation
+            # needs PROTECTED_SYMBOLS, so those are never dropped.
+            while len(self.price_history) >= MAX_PRICE_SYMBOLS:
+                victim = next(
+                    (k for k in self.price_history if k not in PROTECTED_SYMBOLS),
+                    None,
+                )
+                if victim is None:
+                    break
+                del self.price_history[victim]
             self.price_history[symbol] = _TimeSeries(value_key="price")
+        STRATEGY_STATE_ENTRIES.labels(structure="btc_dominance_price_history").set(
+            len(self.price_history)
+        )
 
         # Extract price from market data.
         # NOTE (#197): TickerData/TradeData (strategies/models/market_data.py) expose

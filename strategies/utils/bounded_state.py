@@ -27,6 +27,33 @@ from collections import OrderedDict
 from collections.abc import Iterator, MutableMapping
 from typing import Any
 
+from prometheus_client import Gauge
+
+# Per #278: one gauge for the size of every audited per-key container. The
+# label set is fixed by the structures listed in STATE_STRUCTURES.
+STATE_STRUCTURES = (
+    "btc_dominance_price_history",
+    "cross_exchange_price_cache",
+    "cross_exchange_spread_history",
+    "onchain_metrics_cache",
+    "onchain_metrics_history",
+)
+STRATEGY_STATE_ENTRIES = Gauge(
+    "strategy_state_entries",
+    "Number of keys held by a strategy state container",
+    ["structure"],
+)
+for _name in STATE_STRUCTURES:
+    STRATEGY_STATE_ENTRIES.labels(structure=_name).set(0)
+
+
+def set_bounded(d: dict, key: Any, value: Any, cap: int) -> None:
+    """Set ``d[key]`` and evict the oldest-written keys beyond ``cap``."""
+    d.pop(key, None)
+    d[key] = value
+    while len(d) > cap:
+        del d[next(iter(d))]
+
 
 class TTLBoundedDict(MutableMapping):
     """Dict bounded by a hard max size (LRU) and an optional TTL sweep.
