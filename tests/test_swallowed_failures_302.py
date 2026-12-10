@@ -137,24 +137,24 @@ def _manager(existing: Any, audit: Any) -> Any:
     mongo.is_connected = True
     mongo.get_global_config.return_value = existing
     mongo.upsert_global_config.return_value = "id"
-    mongo.delete_global_config.return_value = True
     mongo.create_audit_record.return_value = audit
     return StrategyConfigManager(mongodb_client=mongo, cache_ttl_seconds=60), mongo
 
 
 @pytest.mark.asyncio
-async def test_set_config_create_audit_failure_deletes_new_config() -> None:
+async def test_set_config_create_audit_failure_reverts_conditionally() -> None:
     manager, mongo = _manager(None, None)
+    mongo.revert_config.return_value = True
     ok, cfg, errors = await manager.set_config(
         "iceberg_detector", {"enabled": True}, "me"
     )
     assert (ok, cfg) == (False, None)
     assert errors
-    mongo.delete_global_config.assert_awaited_once_with("iceberg_detector")
+    mongo.revert_config.assert_awaited_once_with("iceberg_detector", None, 1, None)
 
 
 @pytest.mark.asyncio
-async def test_set_config_update_audit_failure_restores_previous() -> None:
+async def test_set_config_update_audit_failure_restores_previous_version() -> None:
     existing = {
         "version": 2,
         "parameters": {"enabled": False},
@@ -162,31 +162,127 @@ async def test_set_config_update_audit_failure_restores_previous() -> None:
         "created_at": datetime.now(UTC),
     }
     manager, mongo = _manager(existing, None)
+    mongo.revert_config.return_value = True
     ok, _, errors = await manager.set_config(
         "iceberg_detector", {"enabled": True}, "me"
     )
     assert ok is False
     assert errors
-    last = mongo.upsert_global_config.await_args_list[-1]
-    assert last.args[1] == {"enabled": False}
+    assert mongo.revert_config.await_args.args == (
+        "iceberg_detector",
+        None,
+        3,
+        existing,
+    )
+
+
+@pytest.mark.asyncio
+async def test_concurrent_write_is_not_overwritten_and_flagged(caplog: Any) -> None:
+    manager, mongo = _manager(None, None)
+    mongo.revert_config.return_value = False  # version no longer matches
+    manager._cache[manager._make_cache_key("iceberg_detector", None)] = "stale"
+    ok, _, _ = await manager.set_config("iceberg_detector", {"enabled": True}, "me")
+    assert ok is False
+    assert "CONFIG_PARTIAL_WRITE" in caplog.text
+    assert manager._make_cache_key("iceberg_detector", None) not in manager._cache
+
+
+@pytest.mark.asyncio
+async def test_revert_exception_is_partial_write(caplog: Any) -> None:
+    manager, mongo = _manager(None, None)
+    mongo.revert_config.side_effect = RuntimeError("boom")
+    ok, _, _ = await manager.set_config("iceberg_detector", {"enabled": True}, "me")
+    assert ok is False
+    assert "CONFIG_COMPENSATION_ERROR" in caplog.text
 
 
 @pytest.mark.asyncio
 async def test_delete_config_audit_failure_restores_and_fails() -> None:
     existing = {"version": 1, "parameters": {"enabled": True}, "metadata": {}}
     manager, mongo = _manager(existing, None)
+    mongo.restore_deleted_config.return_value = True
     ok, errors = await manager.delete_config("iceberg_detector", "me")
     assert ok is False
     assert errors
-    mongo.upsert_global_config.assert_awaited_once()
+    mongo.restore_deleted_config.assert_awaited_once()
 
 
 @pytest.mark.asyncio
-async def test_compensation_failure_still_returns_failure() -> None:
-    manager, mongo = _manager(None, None)
-    mongo.delete_global_config.return_value = False
-    ok, _, _ = await manager.set_config("iceberg_detector", {"enabled": True}, "me")
-    assert ok is False
+async def test_no_store_client_is_partial_write(caplog: Any) -> None:
+    manager, _ = _manager(None, None)
+    manager.mongodb_client = None
+    await manager._compensate_config("s", None, None, 1)
+    assert "CONFIG_PARTIAL_WRITE" in caplog.text
+
+
+# --- conditional revert at the client ---------------------------------------
+
+
+def _dm(update: Any = None, delete: Any = None, existing: Any = None) -> Any:
+    client = object.__new__(DataManagerClient)
+    client._logger = Mock()
+    client._client = Mock(
+        update=AsyncMock(return_value=update or {}),
+        delete=AsyncMock(return_value=delete or {}),
+        insert=AsyncMock(return_value={}),
+        query=AsyncMock(return_value={"data": [existing] if existing else []}),
+    )
+    return client
+
+
+@pytest.mark.asyncio
+async def test_revert_update_filters_on_written_version() -> None:
+    c = _dm(update={"updated_count": 1})
+    prev = {"_id": "x", "version": 2, "parameters": {"a": 1}}
+    assert await c.revert_config("s1", "BTCUSDT", 3, prev) is True
+    kw = c._client.update.await_args.kwargs
+    assert kw["filter"] == {"strategy_id": "s1", "symbol": "BTCUSDT", "version": 3}
+    assert kw["upsert"] is False
+    assert "_id" not in kw["data"]
+
+
+@pytest.mark.asyncio
+async def test_revert_update_no_match_is_false() -> None:
+    c = _dm(update={"updated_count": 0})
+    assert await c.revert_config("s1", None, 3, {"version": 2}) is False
+
+
+@pytest.mark.asyncio
+async def test_revert_delete_filters_on_written_version() -> None:
+    c = _dm(delete={"deleted_count": 1})
+    assert await c.revert_config("s1", None, 1, None) is True
+    kw = c._client.delete.await_args.kwargs
+    assert kw["filter"] == {"strategy_id": "s1", "version": 1}
+    assert kw["collection"] == "strategy_configs_global"
+
+
+@pytest.mark.asyncio
+async def test_revert_exception_is_false() -> None:
+    c = _dm()
+    c._client.delete = AsyncMock(side_effect=RuntimeError("x"))
+    assert await c.revert_config("s1", None, 1, None) is False
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("symbol", [None, "BTCUSDT"])
+async def test_restore_deleted_inserts_when_absent(symbol: Any) -> None:
+    c = _dm()
+    assert await c.restore_deleted_config("s1", symbol, {"_id": "x", "v": 1}) is True
+    assert c._client.insert.await_args.kwargs["data"] == {"v": 1}
+
+
+@pytest.mark.asyncio
+async def test_restore_deleted_keeps_newer_config() -> None:
+    c = _dm(existing={"strategy_id": "s1", "version": 5})
+    assert await c.restore_deleted_config("s1", None, {"v": 1}) is False
+    c._client.insert.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_restore_deleted_exception_is_false() -> None:
+    c = _dm()
+    c._client.insert = AsyncMock(side_effect=RuntimeError("x"))
+    assert await c.restore_deleted_config("s1", None, {"v": 1}) is False
 
 
 @pytest.mark.asyncio
@@ -218,3 +314,23 @@ async def test_expired_pause_not_reported_running_when_persist_fails() -> None:
     manager = StrategyConfigManager(mongo)
     result = await manager._resume_expired_lifecycle("iceberg_detector", dict(pause))
     assert result["state"] == "paused"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("read", [None, RuntimeError("read failed")])
+async def test_expired_pause_kept_when_refresh_read_is_ambiguous(read: Any) -> None:
+    mongo = AsyncMock()
+    mongo.is_connected = True
+    pause = {
+        "state": "paused",
+        "changed_at": datetime(2020, 1, 1, tzinfo=UTC),
+        "expires_at": datetime(2020, 1, 1, 0, 30, tzinfo=UTC),
+    }
+    if isinstance(read, Exception):
+        mongo.get_lifecycle_state.side_effect = read
+    else:
+        mongo.get_lifecycle_state.return_value = read
+    manager = StrategyConfigManager(mongo)
+    result = await manager._resume_expired_lifecycle("iceberg_detector", dict(pause))
+    assert result["state"] == "paused"
+    mongo.upsert_lifecycle_state.assert_not_called()

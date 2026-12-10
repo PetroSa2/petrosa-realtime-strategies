@@ -303,6 +303,72 @@ class DataManagerClient:
             )
             return None
 
+    async def revert_config(
+        self,
+        strategy_id: str,
+        symbol: str | None,
+        written_version: int,
+        previous: dict[str, Any] | None,
+    ) -> bool:
+        """Undo a config write only if it is still the current version (#302).
+
+        The version sits in the data-manager filter, so the check and the
+        write are one server-side operation: a concurrent newer write does not
+        match and is left alone. Returns True only when the undo was applied.
+        """
+        collection = "strategy_configs_symbol" if symbol else "strategy_configs_global"
+        flt: dict[str, Any] = {"strategy_id": strategy_id, "version": written_version}
+        if symbol:
+            flt["symbol"] = symbol
+        try:
+            if previous:
+                doc = {k: v for k, v in previous.items() if k != "_id"}
+                result = await self._client.update(
+                    database="mongodb",
+                    collection=collection,
+                    filter=flt,
+                    data=doc,
+                    upsert=False,
+                )
+                return bool(result.get("updated_count", 0) > 0)
+            result = await self._client.delete(
+                database="mongodb", collection=collection, filter=flt
+            )
+            return bool(result.get("deleted_count", 0) > 0)
+        except Exception as e:
+            self._logger.error(f"Error reverting config for {strategy_id}: {e}")
+            return False
+
+    async def restore_deleted_config(
+        self, strategy_id: str, symbol: str | None, previous: dict[str, Any]
+    ) -> bool:
+        """Re-insert a config whose delete could not be audited (#302).
+
+        Only inserts when no config exists now, so a config created in the
+        meantime is kept.
+        shortcut: absent-check then insert is not atomic; upgrade when the
+        data-manager offers insert-if-absent for these collections.
+        """
+        try:
+            current = await (
+                self.get_symbol_config(strategy_id, symbol)
+                if symbol
+                else self.get_global_config(strategy_id)
+            )
+            if current:
+                return False
+            await self._client.insert(
+                database="mongodb",
+                collection=(
+                    "strategy_configs_symbol" if symbol else "strategy_configs_global"
+                ),
+                data={k: v for k, v in previous.items() if k != "_id"},
+            )
+            return True
+        except Exception as e:
+            self._logger.error(f"Error restoring config for {strategy_id}: {e}")
+            return False
+
     async def delete_global_config(self, strategy_id: str) -> bool:
         """
         Delete global configuration.

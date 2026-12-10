@@ -329,19 +329,12 @@ class StrategyConfigManager:
             return latest.copy()
 
         if not isinstance(latest, dict):
-            resumed = {
-                "strategy_id": strategy_id,
-                "state": "running",
-                "reason": "lifecycle pause expired",
-                "changed_by": "realtime-strategies:expiry",
-                "changed_at": datetime.now(UTC),
-                "expires_at": None,
-            }
+            # None means "not found" or a failed read; the two cannot be told
+            # apart, so keep the expired pause and retry on the next read (#302).
             logger.error(
                 "LIFECYCLE_PAUSE_EXPIRY_NOT_PERSISTED strategy_id=%s", strategy_id
             )
-            self._set_lifecycle_cache(strategy_id, resumed)
-            return resumed.copy()
+            return lifecycle.copy()
 
         resumed = {
             "strategy_id": strategy_id,
@@ -642,7 +635,9 @@ class StrategyConfigManager:
                 "reason": audit.reason,
             }
             if not await self.mongodb_client.create_audit_record(audit_data):
-                await self._compensate_config(strategy_id, symbol, existing_config)
+                await self._compensate_config(
+                    strategy_id, symbol, existing_config, version
+                )
                 return False, None, ["Failed to write audit record"]
 
             # Invalidate cache
@@ -768,36 +763,29 @@ class StrategyConfigManager:
         strategy_id: str,
         symbol: str | None,
         previous: dict[str, Any] | None,
+        written_version: int | None,
     ) -> None:
         """Undo a config write whose audit record failed (#302).
 
-        shortcut: no compare-and-set on the data-manager API, so a concurrent
-        write between the mutation and this undo can be overwritten. Upgrade
-        when the config route accepts an expected version.
+        The undo is conditional on the version this call wrote (set), or on the
+        config still being absent (delete), so a concurrent write is never
+        overwritten. If the undo does not apply, a distinct partial-write error
+        is logged. The cache entry is dropped either way, so the next read
+        comes from persisted state.
         """
-        client = self.mongodb_client
-        if client is None:
-            logger.error("CONFIG_PARTIAL_WRITE strategy_id=%s", strategy_id)
-            return
-        ok: Any = None
+        client: Any = self.mongodb_client
+        ok = False
         try:
-            if previous and previous.get("parameters") is not None:
-                meta = previous.get("metadata") or {}
-                if symbol:
-                    ok = await client.upsert_symbol_config(
-                        strategy_id, symbol, previous["parameters"], meta
-                    )
-                else:
-                    ok = await client.upsert_global_config(
-                        strategy_id, previous["parameters"], meta
-                    )
-            elif symbol:
-                ok = await client.delete_symbol_config(strategy_id, symbol)
-            else:
-                ok = await client.delete_global_config(strategy_id)
+            if client is None:
+                pass
+            elif written_version is not None:
+                ok = await client.revert_config(
+                    strategy_id, symbol, written_version, previous
+                )
+            elif previous:
+                ok = await client.restore_deleted_config(strategy_id, symbol, previous)
         except Exception as exc:
             logger.error("CONFIG_COMPENSATION_ERROR %s error=%s", strategy_id, exc)
-            ok = None
         if ok:
             logger.error("CONFIG_AUDIT_FAILED_REVERTED strategy_id=%s", strategy_id)
         else:
@@ -865,7 +853,9 @@ class StrategyConfigManager:
                     "reason": reason,
                 }
                 if not await self.mongodb_client.create_audit_record(audit_data):
-                    await self._compensate_config(strategy_id, symbol, existing_config)
+                    await self._compensate_config(
+                        strategy_id, symbol, existing_config, None
+                    )
                     return False, ["Failed to write audit record"]
 
             # Invalidate cache
