@@ -1,5 +1,7 @@
 """Bounded strategy state containers and the strategy_state_entries gauge (#278)."""
 
+import time
+
 import pytest
 from prometheus_client import generate_latest
 
@@ -119,3 +121,23 @@ async def test_external_exchange_writes_are_bounded_and_counted(
     assert len(strat.price_cache) == 3
     assert "kraken_BTCUSDT" in strat.price_cache
     assert _gauge("cross_exchange_price_cache") == 3
+
+
+@pytest.mark.asyncio
+async def test_btc_dominance_inputs_survive_eviction(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(btc_dominance, "MAX_PRICE_SYMBOLS", 5)
+    strat = BitcoinDominanceStrategy()
+    now = time.time()
+    for sym, base in (("BTCUSDT", 100.0), ("ETHUSDT", 10.0), ("BNBUSDT", 1.0)):
+        strat.price_history[sym] = btc_dominance._TimeSeries(value_key="price")
+        strat.price_history[sym].insert(now - 3000, base)
+        strat.price_history[sym].insert(now - 10, base * 1.1)
+    before = await strat._calculate_btc_dominance()
+    for i in range(50):
+        strat._update_price_history(make_mdm(f"S{i}USDT"))
+    assert len(strat.price_history) <= 5
+    assert {"BTCUSDT", "ETHUSDT", "BNBUSDT"} <= set(strat.price_history)
+    assert before is not None
+    assert await strat._calculate_btc_dominance() == before
