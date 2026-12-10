@@ -634,11 +634,7 @@ class StrategyConfigManager:
                 "changed_at": audit.changed_at,
                 "reason": audit.reason,
             }
-            if not await self.mongodb_client.create_audit_record(audit_data):
-                await self._compensate_config(
-                    strategy_id, symbol, existing_config, version
-                )
-                return False, None, ["Failed to write audit record"]
+            await self.mongodb_client.create_audit_record(audit_data)
 
             # Invalidate cache
             cache_key = self._make_cache_key(strategy_id, symbol)
@@ -758,40 +754,6 @@ class StrategyConfigManager:
 
         return success, config, errors
 
-    async def _compensate_config(
-        self,
-        strategy_id: str,
-        symbol: str | None,
-        previous: dict[str, Any] | None,
-        written_version: int | None,
-    ) -> None:
-        """Undo a config write whose audit record failed (#302).
-
-        The undo is conditional on the version this call wrote (set), or on the
-        config still being absent (delete), so a concurrent write is never
-        overwritten. If the undo does not apply, a distinct partial-write error
-        is logged. The cache entry is dropped either way, so the next read
-        comes from persisted state.
-        """
-        client: Any = self.mongodb_client
-        ok = False
-        try:
-            if client is None:
-                pass
-            elif written_version is not None:
-                ok = await client.revert_config(
-                    strategy_id, symbol, written_version, previous
-                )
-            elif previous:
-                ok = await client.restore_deleted_config(strategy_id, symbol, previous)
-        except Exception as exc:
-            logger.error("CONFIG_COMPENSATION_ERROR %s error=%s", strategy_id, exc)
-        if ok:
-            logger.error("CONFIG_AUDIT_FAILED_REVERTED strategy_id=%s", strategy_id)
-        else:
-            logger.error("CONFIG_PARTIAL_WRITE strategy_id=%s", strategy_id)
-        self._cache.pop(self._make_cache_key(strategy_id, symbol), None)
-
     async def delete_config(
         self,
         strategy_id: str,
@@ -852,11 +814,7 @@ class StrategyConfigManager:
                     "changed_at": datetime.now(UTC),
                     "reason": reason,
                 }
-                if not await self.mongodb_client.create_audit_record(audit_data):
-                    await self._compensate_config(
-                        strategy_id, symbol, existing_config, None
-                    )
-                    return False, ["Failed to write audit record"]
+                await self.mongodb_client.create_audit_record(audit_data)
 
             # Invalidate cache
             cache_key = self._make_cache_key(strategy_id, symbol)
