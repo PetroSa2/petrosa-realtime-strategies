@@ -21,9 +21,13 @@ from opentelemetry import trace
 import constants
 from strategies.models.market_data import MarketDataMessage
 from strategies.models.signals import Signal, SignalAction, SignalConfidence, SignalType
+from strategies.utils.bounded_state import STRATEGY_STATE_ENTRIES, set_bounded
 
 # OpenTelemetry tracer for manual spans
 tracer = trace.get_tracer(__name__)
+
+# Hard cap on distinct assets in metrics_history (#278).
+MAX_ASSETS = 20
 
 
 class OnChainMetricsStrategy:
@@ -158,6 +162,10 @@ class OnChainMetricsStrategy:
                 {"BTC": btc_metrics, "ETH": eth_metrics, "last_updated": current_time}
             )
 
+            STRATEGY_STATE_ENTRIES.labels(structure="onchain_metrics_cache").set(
+                len(self.metrics_cache)
+            )
+
             # Update history for trend analysis
             self._update_metrics_history("BTC", btc_metrics)
             self._update_metrics_history("ETH", eth_metrics)
@@ -216,9 +224,12 @@ class OnChainMetricsStrategy:
     def _update_metrics_history(self, asset: str, metrics: dict[str, Any]) -> None:
         """Update metrics history for trend analysis."""
         if asset not in self.metrics_history:
-            self.metrics_history[asset] = []
+            set_bounded(self.metrics_history, asset, [], MAX_ASSETS)
 
         self.metrics_history[asset].append(metrics)
+        STRATEGY_STATE_ENTRIES.labels(structure="onchain_metrics_history").set(
+            len(self.metrics_history)
+        )
 
         # Keep only recent history (7 days worth of hourly data)
         max_entries = 7 * 24  # 7 days * 24 hours

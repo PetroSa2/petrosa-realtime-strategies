@@ -22,9 +22,13 @@ from opentelemetry import trace
 import constants
 from strategies.models.market_data import MarketDataMessage
 from strategies.models.signals import Signal, SignalAction, SignalConfidence, SignalType
+from strategies.utils.bounded_state import STRATEGY_STATE_ENTRIES, set_bounded
 
 # OpenTelemetry tracer for manual spans
 tracer = trace.get_tracer(__name__)
+
+# Hard cap on distinct keys in price_cache and spread_history (#278).
+MAX_CACHE_ENTRIES = 500
 
 
 class CrossExchangeSpreadStrategy:
@@ -144,12 +148,20 @@ class CrossExchangeSpreadStrategy:
 
         if price:
             cache_key = f"binance_{symbol}"
-            self.price_cache[cache_key] = {
-                "price": price,
-                "timestamp": current_time,
-                "exchange": "binance",
-                "symbol": symbol,
-            }
+            set_bounded(
+                self.price_cache,
+                cache_key,
+                {
+                    "price": price,
+                    "timestamp": current_time,
+                    "exchange": "binance",
+                    "symbol": symbol,
+                },
+                MAX_CACHE_ENTRIES,
+            )
+            STRATEGY_STATE_ENTRIES.labels(structure="cross_exchange_price_cache").set(
+                len(self.price_cache)
+            )
 
     def _get_session(self) -> aiohttp.ClientSession:
         """Lazily create (or reuse) the shared HTTP session for external exchanges.
@@ -384,9 +396,6 @@ class CrossExchangeSpreadStrategy:
         lowest_exchange: str,
     ) -> None:
         """Update spread history for trend analysis."""
-        if symbol not in self.spread_history:
-            self.spread_history[symbol] = []
-
         current_time = time.time()
         spread_entry = {
             "timestamp": current_time,
@@ -395,15 +404,18 @@ class CrossExchangeSpreadStrategy:
             "lowest_exchange": lowest_exchange,
         }
 
-        self.spread_history[symbol].append(spread_entry)
-
-        # Keep only recent history (1 hour)
+        # Keep only recent history (1 hour); the symbol count is capped too.
         cutoff_time = current_time - 3600
-        self.spread_history[symbol] = [
+        entries = [
             entry
-            for entry in self.spread_history[symbol]
+            for entry in self.spread_history.get(symbol, [])
             if entry["timestamp"] > cutoff_time
         ]
+        entries.append(spread_entry)
+        set_bounded(self.spread_history, symbol, entries, MAX_CACHE_ENTRIES)
+        STRATEGY_STATE_ENTRIES.labels(structure="cross_exchange_spread_history").set(
+            len(self.spread_history)
+        )
 
     def _should_generate_signal(self, signal_key: str) -> bool:
         """

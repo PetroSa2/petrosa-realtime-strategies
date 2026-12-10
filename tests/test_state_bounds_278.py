@@ -1,0 +1,75 @@
+"""Bounded strategy state containers and the strategy_state_entries gauge (#278)."""
+
+import pytest
+from prometheus_client import generate_latest
+
+from strategies.market_logic import (
+    btc_dominance,
+    cross_exchange_spread,
+    onchain_metrics,
+)
+from strategies.market_logic.btc_dominance import BitcoinDominanceStrategy
+from strategies.market_logic.cross_exchange_spread import CrossExchangeSpreadStrategy
+from strategies.market_logic.onchain_metrics import OnChainMetricsStrategy
+from strategies.utils.bounded_state import (
+    STATE_STRUCTURES,
+    STRATEGY_STATE_ENTRIES,
+    set_bounded,
+)
+from tests.test_btc_dominance import make_mdm
+from tests.test_cross_exchange_spread import make_ticker_mdm
+
+
+def _gauge(structure: str) -> float:
+    return STRATEGY_STATE_ENTRIES.labels(structure=structure)._value.get()
+
+
+def test_set_bounded_evicts_oldest_write():
+    d: dict = {}
+    for i in range(5):
+        set_bounded(d, i, i, 3)
+    set_bounded(d, 2, "again", 3)
+    assert list(d) == [3, 4, 2]
+
+
+def test_btc_dominance_price_history_capped(monkeypatch):
+    monkeypatch.setattr(btc_dominance, "MAX_PRICE_SYMBOLS", 5)
+    strat = BitcoinDominanceStrategy()
+    for i in range(50):
+        strat._update_price_history(make_mdm(f"S{i}USDT"))
+    assert len(strat.price_history) == 5
+    assert "S49USDT" in strat.price_history
+    assert "S0USDT" not in strat.price_history
+    assert _gauge("btc_dominance_price_history") == 5
+
+
+@pytest.mark.asyncio
+async def test_cross_exchange_price_cache_and_history_capped(monkeypatch):
+    monkeypatch.setattr(cross_exchange_spread, "MAX_CACHE_ENTRIES", 5)
+    strat = CrossExchangeSpreadStrategy()
+    for i in range(50):
+        await strat._update_binance_price(make_ticker_mdm(f"S{i}USDT", "10.0"))
+        strat._update_spread_history(f"S{i}USDT", 0.1, "a", "b")
+    assert len(strat.price_cache) == 5
+    assert len(strat.spread_history) == 5
+    assert _gauge("cross_exchange_price_cache") == 5
+    assert _gauge("cross_exchange_spread_history") == 5
+
+
+def test_onchain_history_capped_and_gauges(monkeypatch):
+    monkeypatch.setattr(onchain_metrics, "MAX_ASSETS", 3)
+    strat = OnChainMetricsStrategy()
+    for i in range(20):
+        strat._update_metrics_history(f"A{i}", {"x": i})
+    assert len(strat.metrics_history) == 3
+    assert _gauge("onchain_metrics_history") == 3
+
+
+def test_gauge_label_set_is_bounded_on_metrics_output():
+    out = generate_latest().decode()
+    labels = {
+        line.split('structure="')[1].split('"')[0]
+        for line in out.splitlines()
+        if line.startswith("strategy_state_entries{")
+    }
+    assert labels == set(STATE_STRUCTURES)
