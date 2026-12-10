@@ -21,10 +21,10 @@ from tests.test_cross_exchange_spread import make_ticker_mdm
 
 
 def _gauge(structure: str) -> float:
-    return STRATEGY_STATE_ENTRIES.labels(structure=structure)._value.get()
+    return float(STRATEGY_STATE_ENTRIES.labels(structure=structure)._value.get())
 
 
-def test_set_bounded_evicts_oldest_write():
+def test_set_bounded_evicts_oldest_write() -> None:
     d: dict = {}
     for i in range(5):
         set_bounded(d, i, i, 3)
@@ -32,7 +32,7 @@ def test_set_bounded_evicts_oldest_write():
     assert list(d) == [3, 4, 2]
 
 
-def test_btc_dominance_price_history_capped(monkeypatch):
+def test_btc_dominance_price_history_capped(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(btc_dominance, "MAX_PRICE_SYMBOLS", 5)
     strat = BitcoinDominanceStrategy()
     for i in range(50):
@@ -44,7 +44,9 @@ def test_btc_dominance_price_history_capped(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_cross_exchange_price_cache_and_history_capped(monkeypatch):
+async def test_cross_exchange_price_cache_and_history_capped(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     monkeypatch.setattr(cross_exchange_spread, "MAX_CACHE_ENTRIES", 5)
     strat = CrossExchangeSpreadStrategy()
     for i in range(50):
@@ -56,7 +58,7 @@ async def test_cross_exchange_price_cache_and_history_capped(monkeypatch):
     assert _gauge("cross_exchange_spread_history") == 5
 
 
-def test_onchain_history_capped_and_gauges(monkeypatch):
+def test_onchain_history_capped_and_gauges(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(onchain_metrics, "MAX_ASSETS", 3)
     strat = OnChainMetricsStrategy()
     for i in range(20):
@@ -65,7 +67,7 @@ def test_onchain_history_capped_and_gauges(monkeypatch):
     assert _gauge("onchain_metrics_history") == 3
 
 
-def test_gauge_label_set_is_bounded_on_metrics_output():
+def test_gauge_label_set_is_bounded_on_metrics_output() -> None:
     out = generate_latest().decode()
     labels = {
         line.split('structure="')[1].split('"')[0]
