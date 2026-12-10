@@ -65,6 +65,10 @@ def get_tracer():
     return trace.get_tracer(__name__)
 
 
+class SignalPublishError(Exception):
+    """A generated signal could not be published (#302)."""
+
+
 class NATSConsumer:
     """NATS consumer for processing market data messages."""
 
@@ -964,6 +968,8 @@ class NATSConsumer:
             # Process through market logic strategies (QTZD-style processing)
             await self._process_market_logic_strategies(market_data)
 
+        except SignalPublishError:
+            raise
         except Exception as e:
             self.logger.error("Error processing market data", error=str(e))
 
@@ -1018,6 +1024,8 @@ class NATSConsumer:
                 self.logger.debug(
                     "Processing depth data (no analyzer)", symbol=market_data.symbol
                 )
+        except SignalPublishError:
+            raise
         except Exception as e:
             self.logger.error(f"Error analyzing depth data: {e}", error=str(e))
 
@@ -1025,6 +1033,7 @@ class NATSConsumer:
         self, symbol: str, bids: list, asks: list
     ) -> None:
         """Process microstructure strategies (spread liquidity, iceberg detector)."""
+        publish_errors: list[str] = []
         try:
             for strategy_name, strategy in self.microstructure_strategies.items():
                 if not await self._apply_dynamic_config(strategy_name, strategy):
@@ -1050,8 +1059,20 @@ class NATSConsumer:
                                 signal.signal_action.value,
                             )
 
-                            # Publish signal
-                            await self.publisher.publish_signal(signal)
+                            # Publish signal. A failed publish is not a
+                            # processed message: remember it and raise after
+                            # the remaining strategies ran (#302).
+                            try:
+                                await self.publisher.publish_signal(signal)
+                            except Exception as pub_err:
+                                ctx.record_failure()
+                                publish_errors.append(f"{strategy_name}: {pub_err}")
+                                self.logger.error(
+                                    f"Failed to publish {strategy_name} signal",
+                                    error=str(pub_err),
+                                    symbol=symbol,
+                                )
+                                continue
 
                             self.logger.info(
                                 f"Microstructure signal: {strategy_name}",
@@ -1066,6 +1087,10 @@ class NATSConsumer:
                             symbol=symbol,
                         )
                         # Error is automatically recorded by MetricsContext
+            if publish_errors:
+                raise SignalPublishError("; ".join(publish_errors))
+        except SignalPublishError:
+            raise
         except Exception as e:
             self.logger.error(f"Error processing microstructure strategies: {e}")
             self.metrics.record_error("microstructure_processing")
@@ -1196,6 +1221,8 @@ class NATSConsumer:
             if signals_to_publish:
                 await self._publish_market_logic_signals(signals_to_publish)
 
+        except SignalPublishError:
+            raise
         except Exception as e:
             self.logger.error("Error processing market logic strategies", error=str(e))
             self.metrics.record_error("market_logic_processing")
@@ -1208,21 +1235,30 @@ class NATSConsumer:
         (regime analysis, strategy assessment, action classification) is
         consulted before any order reaches the tradeengine.
         """
-        try:
-            for signal in signals:
+        errors: list[str] = []
+        for signal in signals:
+            try:
                 # Publish signal via CIO intent topic (same path as microstructure)
                 await self.publisher.publish_signal(signal)
-
-                self.logger.info(
-                    "Market logic signal published",
+            except Exception as e:
+                self.logger.error(
+                    "Error publishing market logic signal",
                     strategy=signal.strategy_name,
-                    symbol=signal.symbol,
-                    signal_type=signal.signal_type,
-                    confidence=signal.confidence_score,
+                    error=str(e),
                 )
+                errors.append(f"{signal.strategy_name}: {e}")
+                continue
 
-        except Exception as e:
-            self.logger.error("Error publishing market logic signals", error=str(e))
+            self.logger.info(
+                "Market logic signal published",
+                strategy=signal.strategy_name,
+                symbol=signal.symbol,
+                signal_type=signal.signal_type,
+                confidence=signal.confidence_score,
+            )
+
+        if errors:
+            raise SignalPublishError("; ".join(errors))
 
     def _update_processing_metrics(self, processing_time: float) -> None:
         """Update processing time metrics.

@@ -329,19 +329,12 @@ class StrategyConfigManager:
             return latest.copy()
 
         if not isinstance(latest, dict):
-            resumed = {
-                "strategy_id": strategy_id,
-                "state": "running",
-                "reason": "lifecycle pause expired",
-                "changed_by": "realtime-strategies:expiry",
-                "changed_at": datetime.now(UTC),
-                "expires_at": None,
-            }
+            # None means "not found" or a failed read; the two cannot be told
+            # apart, so keep the expired pause and retry on the next read (#302).
             logger.error(
                 "LIFECYCLE_PAUSE_EXPIRY_NOT_PERSISTED strategy_id=%s", strategy_id
             )
-            self._set_lifecycle_cache(strategy_id, resumed)
-            return resumed.copy()
+            return lifecycle.copy()
 
         resumed = {
             "strategy_id": strategy_id,
@@ -357,9 +350,11 @@ class StrategyConfigManager:
         ):
             self._set_lifecycle_cache(strategy_id, resumed)
             return resumed.copy()
+        # Not persisted: keep reporting the expired pause so a later read retries
+        # the resume, instead of claiming "running" with no stored state (#302).
         logger.error("LIFECYCLE_PAUSE_EXPIRY_RESUME_FAILED strategy_id=%s", strategy_id)
-        self._set_lifecycle_cache(strategy_id, resumed)
-        return resumed.copy()
+        self._set_lifecycle_cache(strategy_id, lifecycle)
+        return lifecycle.copy()
 
     async def get_lifecycle_state(self, strategy_id: str) -> dict[str, Any] | None:
         """Return lifecycle state, failing open when its store is unavailable."""

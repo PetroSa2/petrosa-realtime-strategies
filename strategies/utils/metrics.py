@@ -374,6 +374,7 @@ class MetricsContext:
         self.metrics = metrics or get_metrics()
         self.start_time: float | None = None
         self.signal_recorded = False
+        self.failed = False
 
     def __enter__(self):
         """Start timing."""
@@ -389,7 +390,7 @@ class MetricsContext:
             self.metrics.record_strategy_latency(self.strategy, latency_ms, self.symbol)
 
             # Record execution result
-            if exc_type:
+            if exc_type or self.failed:
                 self.metrics.record_strategy_execution(
                     self.strategy, "failure", self.symbol
                 )
@@ -405,6 +406,10 @@ class MetricsContext:
 
         # Don't suppress exceptions
         return False
+
+    def record_failure(self) -> None:
+        """Mark this run as failed even when the caller catches the exception."""
+        self.failed = True
 
     def record_signal(
         self, signal_type: str, confidence: float, action: str | None = None
