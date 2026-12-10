@@ -148,8 +148,7 @@ class CrossExchangeSpreadStrategy:
 
         if price:
             cache_key = f"binance_{symbol}"
-            set_bounded(
-                self.price_cache,
+            self._cache_price(
                 cache_key,
                 {
                     "price": price,
@@ -157,11 +156,14 @@ class CrossExchangeSpreadStrategy:
                     "exchange": "binance",
                     "symbol": symbol,
                 },
-                MAX_CACHE_ENTRIES,
             )
-            STRATEGY_STATE_ENTRIES.labels(structure="cross_exchange_price_cache").set(
-                len(self.price_cache)
-            )
+
+    def _cache_price(self, key: str, entry: dict[str, Any]) -> None:
+        """Single bounded write path for price_cache, keeps the gauge current."""
+        set_bounded(self.price_cache, key, entry, MAX_CACHE_ENTRIES)
+        STRATEGY_STATE_ENTRIES.labels(structure="cross_exchange_price_cache").set(
+            len(self.price_cache)
+        )
 
     def _get_session(self) -> aiohttp.ClientSession:
         """Lazily create (or reuse) the shared HTTP session for external exchanges.
@@ -230,12 +232,15 @@ class CrossExchangeSpreadStrategy:
                         if "data" in data and "rates" in data["data"]:
                             btc_price = float(data["data"]["rates"].get("USD", 0))
                             if btc_price > 0:
-                                self.price_cache["coinbase_BTCUSDT"] = {
-                                    "price": btc_price,
-                                    "timestamp": current_time,
-                                    "exchange": "coinbase",
-                                    "symbol": "BTCUSDT",
-                                }
+                                self._cache_price(
+                                    "coinbase_BTCUSDT",
+                                    {
+                                        "price": btc_price,
+                                        "timestamp": current_time,
+                                        "exchange": "coinbase",
+                                        "symbol": "BTCUSDT",
+                                    },
+                                )
 
             elif exchange == "kraken":
                 # Kraken API (simplified)
@@ -247,12 +252,15 @@ class CrossExchangeSpreadStrategy:
                             ticker_data = data["result"]["XXBTZUSD"]
                             if "c" in ticker_data and len(ticker_data["c"]) > 0:
                                 btc_price = float(ticker_data["c"][0])  # Current price
-                                self.price_cache["kraken_BTCUSDT"] = {
-                                    "price": btc_price,
-                                    "timestamp": current_time,
-                                    "exchange": "kraken",
-                                    "symbol": "BTCUSDT",
-                                }
+                                self._cache_price(
+                                    "kraken_BTCUSDT",
+                                    {
+                                        "price": btc_price,
+                                        "timestamp": current_time,
+                                        "exchange": "kraken",
+                                        "symbol": "BTCUSDT",
+                                    },
+                                )
 
         except Exception as e:
             self.logger.error(f"Error fetching {exchange} prices", error=str(e))

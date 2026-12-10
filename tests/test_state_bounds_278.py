@@ -75,3 +75,47 @@ def test_gauge_label_set_is_bounded_on_metrics_output() -> None:
         if line.startswith("strategy_state_entries{")
     }
     assert labels == set(STATE_STRUCTURES)
+
+
+class _FakeResponse:
+    status = 200
+
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    async def json(self) -> dict:
+        return self._payload
+
+    async def __aenter__(self) -> "_FakeResponse":
+        return self
+
+    async def __aexit__(self, *exc: object) -> None:
+        return None
+
+
+class _FakeSession:
+    def __init__(self, payload: dict) -> None:
+        self._payload = payload
+
+    def get(self, url: str) -> _FakeResponse:
+        return _FakeResponse(self._payload)
+
+
+@pytest.mark.asyncio
+async def test_external_exchange_writes_are_bounded_and_counted(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(cross_exchange_spread, "MAX_CACHE_ENTRIES", 3)
+    strat = CrossExchangeSpreadStrategy()
+    for i in range(3):
+        await strat._update_binance_price(make_ticker_mdm(f"S{i}USDT", "10.0"))
+    coinbase = _FakeSession({"data": {"rates": {"USD": "50000"}}})
+    kraken = _FakeSession({"result": {"XXBTZUSD": {"c": ["50010"]}}})
+    await strat._fetch_exchange_price(coinbase, "coinbase")  # type: ignore[arg-type]
+    assert len(strat.price_cache) == 3
+    assert "coinbase_BTCUSDT" in strat.price_cache
+    assert _gauge("cross_exchange_price_cache") == 3
+    await strat._fetch_exchange_price(kraken, "kraken")  # type: ignore[arg-type]
+    assert len(strat.price_cache) == 3
+    assert "kraken_BTCUSDT" in strat.price_cache
+    assert _gauge("cross_exchange_price_cache") == 3
