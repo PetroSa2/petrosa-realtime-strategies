@@ -6,6 +6,7 @@ import asyncio
 import os
 import time
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock, MagicMock, patch
 
 import pytest
@@ -515,8 +516,8 @@ def test_restore_api_alias(client, config_manager):
 
 class TestAuditFailureSurfaced302:
     async def test_set_config_fails_when_audit_not_written(
-        self, config_manager, mock_mongodb_client
-    ):
+        self, config_manager: Any, mock_mongodb_client: Any
+    ) -> None:
         mock_mongodb_client.get_global_config = AsyncMock(return_value=None)
         mock_mongodb_client.upsert_global_config = AsyncMock(return_value="config_id")
         mock_mongodb_client.create_audit_record = AsyncMock(return_value=None)
@@ -532,8 +533,8 @@ class TestAuditFailureSurfaced302:
         assert any("audit" in e for e in errors)
 
     async def test_delete_config_fails_when_audit_not_written(
-        self, config_manager, mock_mongodb_client
-    ):
+        self, config_manager: Any, mock_mongodb_client: Any
+    ) -> None:
         mock_mongodb_client.delete_global_config = AsyncMock(return_value=True)
         mock_mongodb_client.get_global_config = AsyncMock(
             return_value={"parameters": {"rsi": 14}, "version": 2}

@@ -406,7 +406,7 @@ async def test_token_is_not_logged_or_repr(monkeypatch, caplog):
 
 
 @pytest.mark.asyncio
-async def test_audit_insert_retries_once_then_succeeds():
+async def test_audit_insert_retries_once_then_succeeds() -> None:
     client = StrategyClient("https://data-manager.test")
     client._client = AsyncMock()
     client._client.insert = AsyncMock(
@@ -417,7 +417,7 @@ async def test_audit_insert_retries_once_then_succeeds():
 
 
 @pytest.mark.asyncio
-async def test_audit_insert_returns_none_after_bounded_retries():
+async def test_audit_insert_returns_none_after_bounded_retries() -> None:
     client = StrategyClient("https://data-manager.test")
     client._client = AsyncMock()
     client._client.insert = AsyncMock(side_effect=RuntimeError("down"))
