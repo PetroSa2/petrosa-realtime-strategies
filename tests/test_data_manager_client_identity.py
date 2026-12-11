@@ -1,5 +1,6 @@
 import logging
 from datetime import UTC, datetime
+from typing import Any
 from unittest.mock import AsyncMock
 
 import httpx
@@ -240,7 +241,8 @@ async def test_audit_insert_encodes_datetime_payload_at_collection_route(monkeyp
     finally:
         await client.disconnect()
 
-    assert audit_id == "audit"
+    assert audit_id
+    assert audit_id.encode() in requests[0].content
     assert requests[0].url.path == "/api/v1/mongodb/strategy_config_audit"
     assert b'"reviewed_at":"2026-10-20T00:00:00+00:00"' in requests[0].content
 
@@ -410,10 +412,35 @@ async def test_audit_insert_retries_once_then_succeeds() -> None:
     client = StrategyClient("https://data-manager.test")
     client._client = AsyncMock()
     client._client.insert = AsyncMock(
-        side_effect=[RuntimeError("boom"), {"inserted_count": 1, "inserted_ids": ["a"]}]
+        side_effect=[RuntimeError("boom"), {"inserted_count": 1}]
     )
-    assert await client.create_audit_record({"strategy_id": "s"}) == "a"
+    audit_id = await client.create_audit_record({"strategy_id": "s"})
+    assert audit_id
     assert client._client.insert.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_audit_retry_after_committed_attempt_writes_one_row() -> None:
+    rows: dict[str, dict[str, Any]] = {}
+    calls: list[int] = []
+
+    async def insert(
+        *, database: str, collection: str, data: dict[str, Any]
+    ) -> dict[str, Any]:
+        if data["_id"] in rows:
+            return {"inserted_count": 0, "duplicates": 1}
+        rows[data["_id"]] = data
+        if not calls:
+            calls.append(1)
+            raise RuntimeError("response lost after commit")
+        return {"inserted_count": 1, "duplicates": 0}
+
+    client = StrategyClient("https://data-manager.test")
+    client._client = AsyncMock()
+    client._client.insert = insert
+    audit_id = await client.create_audit_record({"strategy_id": "s"})
+    assert audit_id == next(iter(rows))
+    assert len(rows) == 1
 
 
 @pytest.mark.asyncio

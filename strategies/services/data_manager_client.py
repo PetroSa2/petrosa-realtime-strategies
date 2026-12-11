@@ -6,6 +6,7 @@ for configuration management and market data access.
 """
 
 import os
+import uuid
 from datetime import UTC, datetime
 from typing import Any
 
@@ -368,9 +369,15 @@ class DataManagerClient:
         Returns:
             Audit record ID or None on failure
         """
-        audit_data = {**audit_data, "changed_at": datetime.now(UTC)}
-        # Bounded retry: 2 attempts, then log and return None (callers treat
-        # None as a failed audit write).
+        # One stable _id for every attempt: if an attempt commits but its
+        # response is lost, the retry hits a duplicate key (data-manager
+        # reports duplicates > 0) and counts as success, never a second row.
+        audit_data = {
+            **audit_data,
+            "_id": audit_data.get("_id") or uuid.uuid4().hex,
+            "changed_at": datetime.now(UTC),
+        }
+        audit_id = audit_data["_id"]
         for attempt in (1, 2):
             try:
                 result = await self._client.insert(
@@ -378,11 +385,14 @@ class DataManagerClient:
                     collection="strategy_config_audit",
                     data=audit_data,
                 )
-                if result.get("inserted_count", 0) > 0:
+                if (
+                    result.get("inserted_count", 0) > 0
+                    or result.get("duplicates", 0) > 0
+                ):
                     self._logger.info(
                         f"Created audit record for {audit_data.get('strategy_id')}"
                     )
-                    return str(result.get("inserted_ids", [None])[0])
+                    return str(audit_id)
                 self._logger.warning(f"Audit insert attempt {attempt} inserted 0 rows")
             except Exception as e:
                 self._logger.warning(
