@@ -368,25 +368,30 @@ class DataManagerClient:
         Returns:
             Audit record ID or None on failure
         """
-        try:
-            audit_data = {**audit_data, "changed_at": datetime.now(UTC)}
-
-            result = await self._client.insert(
-                database="mongodb",
-                collection="strategy_config_audit",
-                data=audit_data,
-            )
-
-            if result.get("inserted_count", 0) > 0:
-                self._logger.info(
-                    f"Created audit record for {audit_data.get('strategy_id')}"
+        audit_data = {**audit_data, "changed_at": datetime.now(UTC)}
+        # Bounded retry: 2 attempts, then log and return None (callers treat
+        # None as a failed audit write).
+        for attempt in (1, 2):
+            try:
+                result = await self._client.insert(
+                    database="mongodb",
+                    collection="strategy_config_audit",
+                    data=audit_data,
                 )
-                return str(result.get("inserted_ids", [None])[0])
-            return None
-
-        except Exception as e:
-            self._logger.error(f"Error creating audit record: {e}")
-            return None
+                if result.get("inserted_count", 0) > 0:
+                    self._logger.info(
+                        f"Created audit record for {audit_data.get('strategy_id')}"
+                    )
+                    return str(result.get("inserted_ids", [None])[0])
+                self._logger.warning(f"Audit insert attempt {attempt} inserted 0 rows")
+            except Exception as e:
+                self._logger.warning(
+                    f"Error creating audit record (attempt {attempt}): {e}"
+                )
+        self._logger.error(
+            f"Audit record not created for {audit_data.get('strategy_id')}"
+        )
+        return None
 
     async def get_audit_trail(
         self, strategy_id: str, symbol: str | None = None, limit: int = 100

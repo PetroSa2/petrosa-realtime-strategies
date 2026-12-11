@@ -403,3 +403,23 @@ async def test_token_is_not_logged_or_repr(monkeypatch, caplog):
             await client.close()
 
     assert token not in caplog.text
+
+
+@pytest.mark.asyncio
+async def test_audit_insert_retries_once_then_succeeds():
+    client = StrategyClient("https://data-manager.test")
+    client._client = AsyncMock()
+    client._client.insert = AsyncMock(
+        side_effect=[RuntimeError("boom"), {"inserted_count": 1, "inserted_ids": ["a"]}]
+    )
+    assert await client.create_audit_record({"strategy_id": "s"}) == "a"
+    assert client._client.insert.await_count == 2
+
+
+@pytest.mark.asyncio
+async def test_audit_insert_returns_none_after_bounded_retries():
+    client = StrategyClient("https://data-manager.test")
+    client._client = AsyncMock()
+    client._client.insert = AsyncMock(side_effect=RuntimeError("down"))
+    assert await client.create_audit_record({"strategy_id": "s"}) is None
+    assert client._client.insert.await_count == 2

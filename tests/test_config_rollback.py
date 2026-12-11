@@ -511,3 +511,38 @@ def test_restore_api_alias(client, config_manager):
 
         assert response.status_code == 200
         mock_rollback.assert_called_once()
+
+
+class TestAuditFailureSurfaced302:
+    async def test_set_config_fails_when_audit_not_written(
+        self, config_manager, mock_mongodb_client
+    ):
+        mock_mongodb_client.get_global_config = AsyncMock(return_value=None)
+        mock_mongodb_client.upsert_global_config = AsyncMock(return_value="config_id")
+        mock_mongodb_client.create_audit_record = AsyncMock(return_value=None)
+
+        success, config, errors = await config_manager.set_config(
+            strategy_id="btc_dominance",
+            parameters={"window_hours": 48},
+            changed_by="admin",
+        )
+
+        assert success is False
+        assert config is None
+        assert any("audit" in e for e in errors)
+
+    async def test_delete_config_fails_when_audit_not_written(
+        self, config_manager, mock_mongodb_client
+    ):
+        mock_mongodb_client.delete_global_config = AsyncMock(return_value=True)
+        mock_mongodb_client.get_global_config = AsyncMock(
+            return_value={"parameters": {"rsi": 14}, "version": 2}
+        )
+        mock_mongodb_client.create_audit_record = AsyncMock(return_value=None)
+
+        success, errors = await config_manager.delete_config(
+            strategy_id="s1", changed_by="admin"
+        )
+
+        assert success is False
+        assert any("audit" in e for e in errors)

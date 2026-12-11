@@ -29,6 +29,8 @@ from strategies.utils.metrics import initialize_metrics
 
 logger = logging.getLogger(__name__)
 
+AUDIT_FAILED_MSG = "Configuration changed but audit record could not be written"
+
 
 class StrategyConfigManager:
     """
@@ -634,12 +636,16 @@ class StrategyConfigManager:
                 "changed_at": audit.changed_at,
                 "reason": audit.reason,
             }
-            await self.mongodb_client.create_audit_record(audit_data)
+            audit_id = await self.mongodb_client.create_audit_record(audit_data)
 
-            # Invalidate cache
+            # Invalidate cache (the config write already happened)
             cache_key = self._make_cache_key(strategy_id, symbol)
             if cache_key in self._cache:
                 del self._cache[cache_key]
+
+            if not audit_id:
+                self._record_audit_failure(strategy_id, symbol)
+                return False, None, [AUDIT_FAILED_MSG]
 
             # Record configuration change metric
             metrics = initialize_metrics()
@@ -657,6 +663,16 @@ class StrategyConfigManager:
         except Exception as e:
             logger.error(f"Error setting config: {e}")
             return False, None, [str(e)]
+
+    def _record_audit_failure(self, strategy_id: str, symbol: str | None) -> None:
+        """Count and log a config change whose audit row was not written (#302)."""
+        logger.error(
+            f"Config changed but audit write failed: {strategy_id}"
+            f"{' (' + symbol + ')' if symbol else ''}"
+        )
+        metrics = initialize_metrics()
+        if metrics:
+            metrics.record_error("config_audit_write", strategy_id)
 
     async def rollback_config(
         self,
@@ -814,12 +830,19 @@ class StrategyConfigManager:
                     "changed_at": datetime.now(UTC),
                     "reason": reason,
                 }
-                await self.mongodb_client.create_audit_record(audit_data)
+                audit_id = await self.mongodb_client.create_audit_record(audit_data)
+                audit_failed = not audit_id
+            else:
+                audit_failed = False
 
-            # Invalidate cache
+            # Invalidate cache (the delete already happened)
             cache_key = self._make_cache_key(strategy_id, symbol)
             if cache_key in self._cache:
                 del self._cache[cache_key]
+
+            if audit_failed:
+                self._record_audit_failure(strategy_id, symbol)
+                return False, [AUDIT_FAILED_MSG]
 
             # Record configuration change metric
             metrics = initialize_metrics()
