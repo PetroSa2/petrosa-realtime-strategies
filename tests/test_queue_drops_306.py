@@ -229,6 +229,80 @@ async def test_failed_refresh_keeps_an_enabled_strategy_and_its_values(
     assert await run_message(make_consumer(manager)) == 1
 
 
+@pytest.mark.parametrize("problem", ["hanging", "failing"])
+async def test_settings_older_than_the_limit_block_the_strategy(
+    manager: StrategyConfigManager, dm: DataManager, problem: str
+) -> None:
+    clock = Clock()
+    consumer = make_consumer(manager)
+    metrics = cm.initialize_metrics()
+
+    async def message_after(seconds: float) -> int:
+        clock.now += seconds
+        sent = await run_message(consumer)
+        if problem == "failing":
+            await manager._runtime_tasks[STRATEGY]
+        return sent
+
+    with (
+        patch.object(cm.time, "monotonic", clock.monotonic),
+        patch.object(metrics, "strategy_blocked_total") as blocked,
+        patch.object(cm.logger, "error") as log,
+    ):
+        await refresh(manager)
+        blocked.reset_mock()  # the first read was still running
+        log.reset_mock()
+        manager._runtime_next_blocked_log.clear()
+        dm.failing = problem == "failing"
+        if problem == "hanging":
+            dm.answering.clear()
+        assert await message_after(900) == 1
+        blocked.add.assert_not_called()
+
+        assert await message_after(1) == 0
+        assert await message_after(1) == 0
+        assert [call.args for call in blocked.add.call_args_list] == [(1,), (1,)]
+        assert blocked.add.call_args.kwargs == {"attributes": {"strategy": STRATEGY}}
+        logged = [c.args for c in log.call_args_list if "blocked" in c.args[0]]
+        assert [args[1:] for args in logged] == [
+            (STRATEGY, "its settings are 901 s old")
+        ]
+
+        # A successful read unblocks it.
+        dm.failing = False
+        dm.answering.set()
+        await manager._runtime_tasks[STRATEGY]
+        await refresh(manager)
+        assert await message_after(0) == 1
+
+
+async def test_blocked_series_exist_from_the_start(
+    manager: StrategyConfigManager,
+) -> None:
+    with patch.object(cm.initialize_metrics(), "strategy_blocked_total") as blocked:
+        await manager.log_resolved_configs()
+    assert {c.kwargs["attributes"]["strategy"] for c in blocked.add.call_args_list} == (
+        set(STRATEGY_DEFAULTS)
+    )
+    assert {c.args for c in blocked.add.call_args_list} == {(0,)}
+
+
+async def test_a_slow_read_counts_as_old_from_its_start(
+    manager: StrategyConfigManager, dm: DataManager
+) -> None:
+    clock = Clock()
+    with patch.object(cm.time, "monotonic", clock.monotonic):
+        dm.answering.clear()
+        await manager.get_runtime_config(STRATEGY)
+        async with asyncio.timeout(30):
+            while not dm.reads:
+                await asyncio.sleep(0)
+        clock.now += 901
+        dm.answering.set()
+        await manager._runtime_tasks[STRATEGY]
+        assert await manager.get_runtime_config(STRATEGY) is None
+
+
 async def test_settings_are_read_again_after_a_minute_and_failures_sooner(
     manager: StrategyConfigManager, dm: DataManager
 ) -> None:
@@ -260,6 +334,7 @@ async def test_failures_are_logged_once_a_minute_with_the_age(
         patch.object(cm.logger, "error") as log,
     ):
         await refresh(manager)
+        log.reset_mock()
         dm.failing = True
         for _ in range(13):
             clock.now += 5

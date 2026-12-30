@@ -1140,7 +1140,7 @@ class NATSConsumer:
         Unknown parameter keys (i.e. no matching attribute) are ignored — this only
         ever narrows to parameters the strategy already declares via `constants.py`.
 
-        Returns whether the strategy may run. It may not while its settings are unknown.
+        Returns whether the strategy may run. It may not while its settings are unknown or too old.
         """
         if self.config_manager is None:
             return True
@@ -1153,7 +1153,7 @@ class NATSConsumer:
                 error=str(e),
             )
             return False
-        if config is None:  # never read: the strategy may be disabled (#306)
+        if config is None:  # unknown or too old: it may be disabled by now (#306)
             return False
         remap = self._CONFIG_ATTR_REMAP.get(strategy_name, {})
         parameters = config.get("parameters") or {}

@@ -67,8 +67,13 @@ class RealtimeStrategyMetrics:
             description="Realtime message lag in seconds by bounded stream",
             unit="s",
         )
+        self.strategy_blocked_total = self.meter.create_counter(
+            name="petrosa_realtime_strategy_blocked_total",
+            description="Messages a strategy skipped because its settings are unknown or too old",
+            unit="1",
+        )
         # Compatibility handles for callers from the pre-catalog API.  They all
-        # point at one of the two bounded instruments above.
+        # point at messages_total or lag_seconds above.
         self.messages_processed = self.messages_total
         self.message_latency = self.lag_seconds
         self.consumer_lag = self.lag_seconds
@@ -249,6 +254,10 @@ class RealtimeStrategyMetrics:
             strategy: Strategy name (optional)
         """
         self._count("unknown", "error")
+
+    def record_strategy_blocked(self, strategy_id: str, count: int = 1) -> None:
+        """Count a message skipped because the settings are unknown or too old (#306)."""
+        self.strategy_blocked_total.add(count, attributes={"strategy": strategy_id})
 
     def record_dropped(self) -> None:
         """Count a message dropped unread because the consumer queue was full (#306)."""

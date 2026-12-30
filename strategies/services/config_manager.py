@@ -34,6 +34,8 @@ logger = logging.getLogger(__name__)
 RUNTIME_REFRESH_SECONDS = 60.0
 RUNTIME_RETRY_SECONDS = 5.0
 RUNTIME_FAILURE_LOG_SECONDS = 60.0
+# Settings older than this are not used: the strategy sends no signals until a read succeeds.
+RUNTIME_MAX_AGE_SECONDS = 900.0
 # How long start-up waits for the first read. Strategies without settings stay silent.
 RUNTIME_STARTUP_SECONDS = 30.0
 
@@ -78,6 +80,7 @@ class StrategyConfigManager:
         self._runtime_read_at: dict[str, float] = {}
         self._runtime_next_read: dict[str, float] = {}
         self._runtime_next_log: dict[str, float] = {}
+        self._runtime_next_blocked_log: dict[str, float] = {}
         self._runtime_tasks: dict[str, asyncio.Task[None]] = {}
         self._runtime_changes: dict[str, int] = {}
 
@@ -280,12 +283,30 @@ class StrategyConfigManager:
         Never waits: ``get_config`` can take minutes on a slow data-manager, and awaiting it
         for each message filled the queue until messages were dropped (#306).
 
-        None means the settings were never read. The strategy may be disabled, so the caller
-        must not run it. A failed refresh keeps the last settings that were read.
+        A failed refresh keeps the last settings, up to ``RUNTIME_MAX_AGE_SECONDS``. None
+        means they are older than that or were never read. The strategy may be disabled by
+        now, so the caller must not run it.
         """
-        if time.monotonic() >= self._runtime_next_read.get(strategy_id, float("-inf")):
+        now = time.monotonic()
+        if now >= self._runtime_next_read.get(strategy_id, float("-inf")):
             self._start_runtime_refresh(strategy_id)
-        return self._runtime.get(strategy_id)
+        read_at = self._runtime_read_at.get(strategy_id)
+        if read_at is not None and now - read_at <= RUNTIME_MAX_AGE_SECONDS:
+            return self._runtime[strategy_id]
+        initialize_metrics().record_strategy_blocked(strategy_id)
+        self._log_blocked(strategy_id, now, read_at)
+        return None
+
+    def _log_blocked(self, strategy_id: str, now: float, read_at: float | None) -> None:
+        """At most once a minute per strategy; the message path calls this per message."""
+        if now < self._runtime_next_blocked_log.get(strategy_id, float("-inf")):
+            return
+        self._runtime_next_blocked_log[strategy_id] = now + RUNTIME_FAILURE_LOG_SECONDS
+        if read_at is None:
+            reason = "its settings were never read"
+        else:
+            reason = f"its settings are {now - read_at:.0f} s old"
+        logger.error("Strategy %s is blocked, no signals: %s", strategy_id, reason)
 
     def _start_runtime_refresh(self, strategy_id: str) -> asyncio.Task[None]:
         task = self._runtime_tasks.get(strategy_id)
@@ -299,6 +320,7 @@ class StrategyConfigManager:
         try:
             while True:
                 changes = self._runtime_changes.get(strategy_id, 0)
+                started = time.monotonic()
                 config = await self._read_runtime_config(strategy_id)
                 if changes == self._runtime_changes.get(strategy_id, 0):
                     break
@@ -308,10 +330,11 @@ class StrategyConfigManager:
             )
             self._log_runtime_failure(strategy_id, e)
             return
-        now = time.monotonic()
         self._runtime[strategy_id] = config
-        self._runtime_read_at[strategy_id] = now
-        self._runtime_next_read[strategy_id] = now + RUNTIME_REFRESH_SECONDS
+        self._runtime_read_at[strategy_id] = started  # a slow read is already old
+        self._runtime_next_read[strategy_id] = (
+            time.monotonic() + RUNTIME_REFRESH_SECONDS
+        )
 
     async def _read_runtime_config(self, strategy_id: str) -> dict[str, Any]:
         """Resolve the settings from data-manager, raising when they cannot be read.
@@ -334,7 +357,7 @@ class StrategyConfigManager:
         return self._apply_lifecycle(config, lifecycle)
 
     def _log_runtime_failure(self, strategy_id: str, error: Exception) -> None:
-        """Say what the strategy runs on now, at most once a minute per strategy."""
+        """Log why the read failed, at most once a minute per strategy."""
         now = time.monotonic()
         if now < self._runtime_next_log.get(strategy_id, float("-inf")):
             return
@@ -348,7 +371,7 @@ class StrategyConfigManager:
             )
         else:
             logger.error(
-                "Settings refresh failed for %s; keeping the ones read %.0f s ago: %s",
+                "Settings refresh failed for %s; last read %.0f s ago: %s",
                 strategy_id,
                 now - read_at,
                 error,
@@ -580,6 +603,9 @@ class StrategyConfigManager:
     async def log_resolved_configs(self) -> None:
         """Log the resolved configuration source for every runtime strategy."""
         strategy_ids = list_all_strategies()
+        for strategy_id in strategy_ids:
+            # Export the series at 0, so an alert on its increase sees the first message.
+            initialize_metrics().record_strategy_blocked(strategy_id, 0)
         await asyncio.wait(
             [self._start_runtime_refresh(strategy_id) for strategy_id in strategy_ids],
             timeout=RUNTIME_STARTUP_SECONDS,
