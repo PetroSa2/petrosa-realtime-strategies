@@ -20,7 +20,8 @@ def test_realtime_catalog_uses_only_bounded_metric_labels(monkeypatch):
     assert set(counter_attrs) == {"stream", "outcome"}
     assert set(histogram_attrs) == {"stream"}
     assert {call.kwargs["name"] for call in meter.create_counter.call_args_list} == {
-        "petrosa_realtime_messages_total"
+        "petrosa_realtime_messages_total",
+        "petrosa_realtime_strategy_blocked_total",  # one series per strategy (#306)
     }
     assert {call.kwargs["name"] for call in meter.create_histogram.call_args_list} == {
         "petrosa_realtime_lag_seconds",

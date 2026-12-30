@@ -78,7 +78,7 @@ class TestPriceExtractionFix:
 
 
 class TestDynamicConfigWiring:
-    """#197 AC4: config_manager.get_config() values reach the live strategy instance."""
+    """#197 AC4: config_manager.get_runtime_config() values reach the live strategy instance."""
 
     @pytest.fixture
     def consumer(self):
@@ -106,7 +106,7 @@ class TestDynamicConfigWiring:
         assert strat.high_threshold != 55.0
 
         mock_config_manager = Mock()
-        mock_config_manager.get_config = AsyncMock(
+        mock_config_manager.get_runtime_config = AsyncMock(
             return_value={
                 "parameters": {"high_threshold": 55.0, "low_threshold": 20.0},
                 "source": "mongodb",
@@ -118,7 +118,7 @@ class TestDynamicConfigWiring:
 
         assert strat.high_threshold == 55.0
         assert strat.low_threshold == 20.0
-        mock_config_manager.get_config.assert_awaited_once_with("btc_dominance")
+        mock_config_manager.get_runtime_config.assert_awaited_once_with("btc_dominance")
 
     @pytest.mark.asyncio
     async def test_config_manager_remaps_cross_exchange_spread_key(self, consumer):
@@ -127,7 +127,7 @@ class TestDynamicConfigWiring:
         assert strat.spread_threshold != 1.23
 
         mock_config_manager = Mock()
-        mock_config_manager.get_config = AsyncMock(
+        mock_config_manager.get_runtime_config = AsyncMock(
             return_value={"parameters": {"spread_threshold_percent": 1.23}}
         )
         consumer.config_manager = mock_config_manager
@@ -140,7 +140,7 @@ class TestDynamicConfigWiring:
     async def test_unknown_parameter_keys_are_ignored(self, consumer):
         strat = BitcoinDominanceStrategy()
         mock_config_manager = Mock()
-        mock_config_manager.get_config = AsyncMock(
+        mock_config_manager.get_runtime_config = AsyncMock(
             return_value={"parameters": {"totally_unknown_key": 999}}
         )
         consumer.config_manager = mock_config_manager
@@ -154,7 +154,9 @@ class TestDynamicConfigWiring:
         strat = BitcoinDominanceStrategy()
         original = strat.high_threshold
         mock_config_manager = Mock()
-        mock_config_manager.get_config = AsyncMock(side_effect=RuntimeError("boom"))
+        mock_config_manager.get_runtime_config = AsyncMock(
+            side_effect=RuntimeError("boom")
+        )
         consumer.config_manager = mock_config_manager
 
         await consumer._apply_dynamic_config("btc_dominance", strat)
@@ -171,7 +173,7 @@ class TestDynamicConfigWiring:
             "cross_exchange_spread": enabled,
         }
         consumer.config_manager = Mock()
-        consumer.config_manager.get_config = AsyncMock(
+        consumer.config_manager.get_runtime_config = AsyncMock(
             side_effect=lambda strategy_id: {
                 "parameters": {"enabled": strategy_id != "btc_dominance"}
             }
@@ -193,7 +195,7 @@ class TestDynamicConfigWiring:
             "spread_liquidity": enabled,
         }
         consumer.config_manager = Mock()
-        consumer.config_manager.get_config = AsyncMock(
+        consumer.config_manager.get_runtime_config = AsyncMock(
             side_effect=lambda strategy_id: {
                 "parameters": {"enabled": strategy_id != "iceberg_detector"}
             }

@@ -60,6 +60,11 @@ class MongoDBClient:
         health = await self.data_manager_client.health_check()
         return bool(health.get("ready", False))
 
+    async def read_strategy_settings(
+        self, strategy_id: str
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        return await self.data_manager_client.read_strategy_settings(strategy_id)
+
     async def get_lifecycle_state(self, strategy_id: str) -> dict[str, Any] | None:
         return await self.data_manager_client.get_lifecycle_state(strategy_id)
 

@@ -239,20 +239,20 @@ async def test_consumer_message_handler_yields_to_event_loop(consumer):
 @pytest.mark.asyncio
 async def test_enqueue_message_does_not_block_when_queue_is_full(consumer):
     consumer._message_queue = asyncio.Queue(maxsize=1)
-    consumer.metrics.record_error = Mock()
+    consumer.metrics.record_dropped = Mock()
 
     await consumer._enqueue_message(Mock())
     await consumer._enqueue_message(Mock())
 
     assert consumer._message_queue.qsize() == 1
     assert consumer.error_count == 1
-    consumer.metrics.record_error.assert_called_once_with("consumer_queue_full")
+    consumer.metrics.record_dropped.assert_called_once_with()
 
 
 @pytest.mark.asyncio
 async def test_enqueue_message_rate_limits_queue_full_warnings(consumer):
     consumer._message_queue = asyncio.Queue(maxsize=1)
-    consumer.metrics.record_error = Mock()
+    consumer.metrics.record_dropped = Mock()
     consumer.logger = Mock()
 
     await consumer._enqueue_message(Mock())
@@ -261,7 +261,7 @@ async def test_enqueue_message_rate_limits_queue_full_warnings(consumer):
 
     assert consumer.error_count == 2
     assert consumer.logger.warning.call_count == 1
-    assert consumer.metrics.record_error.call_count == 2
+    assert consumer.metrics.record_dropped.call_count == 2
 
 
 @pytest.mark.asyncio
@@ -424,7 +424,7 @@ async def test_consumer_microstructure_strategies_apply_dynamic_config(consumer)
     consumer.microstructure_strategies = {"spread_liquidity": strategy}
 
     consumer.config_manager = AsyncMock()
-    consumer.config_manager.get_config = AsyncMock(
+    consumer.config_manager.get_runtime_config = AsyncMock(
         return_value={"parameters": {"spread_threshold_bps": 25.0}}
     )
 
@@ -432,7 +432,9 @@ async def test_consumer_microstructure_strategies_apply_dynamic_config(consumer)
         "BTCUSDT", [(50000.0, 1.0)], [(50001.0, 1.0)]
     )
 
-    consumer.config_manager.get_config.assert_awaited_once_with("spread_liquidity")
+    consumer.config_manager.get_runtime_config.assert_awaited_once_with(
+        "spread_liquidity"
+    )
     assert strategy.spread_threshold_bps == 25.0
     strategy.analyze.assert_called_once()
 

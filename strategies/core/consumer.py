@@ -16,6 +16,7 @@ import nats
 import structlog
 from nats.aio.client import Client as NATSClient
 from nats.aio.subscription import Subscription
+from nats.errors import SlowConsumerError
 from opentelemetry import trace
 
 # Conditional import for CI compatibility
@@ -111,6 +112,7 @@ class NATSConsumer:
         self.shutdown_event = asyncio.Event()
         self.message_count = 0
         self.error_count = 0
+        self.dropped_count = 0
         self.error_tracker = WindowedErrorTracker()
         self.last_message_time = None
         self._last_queue_full_warning_at = 0.0
@@ -351,6 +353,11 @@ class NATSConsumer:
             error=str(exception),
             consumer_name=self.consumer_name,
         )
+        if isinstance(exception, SlowConsumerError):
+            # The client calls this once for each message that it dropped.
+            self.dropped_count += 1
+            self.metrics.record_dropped()
+            return
         self.metrics.record_error("nats_error")
 
     async def _on_nats_disconnected(self) -> None:
@@ -491,22 +498,27 @@ class NATSConsumer:
             await asyncio.sleep(0)
 
     async def _enqueue_message(self, msg) -> None:
-        """Accept messages without making the NATS reader await processing."""
+        """Accept messages without making the NATS reader await processing.
+
+        Drop policy: when the queue is full the newest message is dropped, counted as
+        ``petrosa_realtime_messages_total{outcome="dropped"}`` and logged every 30 s.
+        """
         try:
             self._message_queue.put_nowait((msg, time.perf_counter()))
         except asyncio.QueueFull:
+            self.dropped_count += 1
             now = time.monotonic()
             if now - self._last_queue_full_warning_at >= 30:
                 self.logger.warning(
                     "Consumer processing queue is full; dropping messages",
                     event_type="consumer_queue_full",
                     queue_size=self._message_queue.maxsize,
-                    dropped_messages=self.error_count + 1,
+                    dropped_messages=self.dropped_count,
                 )
                 self._last_queue_full_warning_at = now
             self.error_count += 1
             self.error_tracker.record_error()
-            self.metrics.record_error("consumer_queue_full")
+            self.metrics.record_dropped()
 
     async def _message_worker(self) -> None:
         """Process queued messages independently from the NATS reader loop."""
@@ -1127,18 +1139,22 @@ class NATSConsumer:
         env/defaults) onto matching instance attributes before each processing call.
         Unknown parameter keys (i.e. no matching attribute) are ignored — this only
         ever narrows to parameters the strategy already declares via `constants.py`.
+
+        Returns whether the strategy may run. It may not while its settings are unknown or too old.
         """
         if self.config_manager is None:
             return True
         try:
-            config = await self.config_manager.get_config(strategy_name)
+            config = await self.config_manager.get_runtime_config(strategy_name)
         except Exception as e:
-            self.logger.debug(
-                "Dynamic config lookup failed; using strategy's existing values",
+            self.logger.error(
+                "Settings lookup failed; not running the strategy",
                 strategy=strategy_name,
                 error=str(e),
             )
-            return True
+            return False
+        if config is None:  # unknown or too old: it may be disabled by now (#306)
+            return False
         remap = self._CONFIG_ATTR_REMAP.get(strategy_name, {})
         parameters = config.get("parameters") or {}
         enabled = parameters.get("enabled", True)
@@ -1283,6 +1299,7 @@ class NATSConsumer:
         return {
             "message_count": self.message_count,
             "error_count": self.error_count,
+            "dropped_count": self.dropped_count,
             "is_running": self.is_running,
             "last_message_time": self.last_message_time,
             "max_processing_time_ms": self.max_processing_time,
