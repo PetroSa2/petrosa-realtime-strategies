@@ -87,11 +87,15 @@ class RealtimeStrategyMetrics:
             lambda: deque(maxlen=self._MAX_LATENCY_SAMPLES)
         )
         self._last_summary = time.monotonic()
+        # Export the drop series from the start, so an alert on its increase sees the first drop.
+        self.messages_total.add(
+            0, attributes={"stream": "unknown", "outcome": "dropped"}
+        )
 
     _MAX_LATENCY_SAMPLES = 20_000
 
     _STREAMS = frozenset({"depth", "trade", "ticker", "mark_price", "unknown"})
-    _OUTCOMES = frozenset({"processed", "invalid", "error", "skipped"})
+    _OUTCOMES = frozenset({"processed", "invalid", "error", "skipped", "dropped"})
 
     @staticmethod
     def _attributes(subject: str | None) -> dict[str, str]:
@@ -245,6 +249,10 @@ class RealtimeStrategyMetrics:
             strategy: Strategy name (optional)
         """
         self._count("unknown", "error")
+
+    def record_dropped(self) -> None:
+        """Count a message dropped unread because the consumer queue was full (#306)."""
+        self._count("unknown", "dropped")
 
     def update_consumer_lag(self, lag_seconds: float):
         """

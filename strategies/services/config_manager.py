@@ -29,6 +29,13 @@ from strategies.utils.metrics import initialize_metrics
 
 logger = logging.getLogger(__name__)
 
+# How often the message path re-reads a strategy's settings in the background. The
+# reads mostly hit the caches below, so this adds seconds, not a second TTL, to how old
+# the settings can be (#306).
+RUNTIME_REFRESH_SECONDS = 5.0
+# How long the message path waits for settings that were never read before.
+RUNTIME_FIRST_READ_SECONDS = 5.0
+
 AUDIT_FAILED_MSG = "Configuration changed but audit record could not be written"
 
 
@@ -63,6 +70,12 @@ class StrategyConfigManager:
         self._cache: dict[str, tuple[dict[str, Any], float]] = {}
         self._lifecycle_cache: dict[str, tuple[dict[str, Any] | None, float]] = {}
         self._lifecycle_cache_lock = asyncio.Lock()
+
+        # Last resolved settings per strategy, served to the message path without waiting
+        # on data-manager: strategy_id -> (config, time.monotonic() of the read).
+        self._runtime: dict[str, tuple[dict[str, Any], float]] = {}
+        self._runtime_tasks: dict[str, asyncio.Task] = {}
+        self._runtime_changes: dict[str, int] = {}
 
         # Background tasks
         self._cache_refresh_task: asyncio.Task | None = None
@@ -105,6 +118,11 @@ class StrategyConfigManager:
                 await self._cache_refresh_task
             except asyncio.CancelledError:
                 pass
+
+        runtime_tasks = list(self._runtime_tasks.values())
+        for task in runtime_tasks:
+            task.cancel()
+        await asyncio.gather(*runtime_tasks, return_exceptions=True)
 
         if self.mongodb_client:
             await self.mongodb_client.disconnect()
@@ -264,6 +282,57 @@ class StrategyConfigManager:
         result["cache_hit"] = False
         result["load_time_ms"] = (time.time() - start_time) * 1000
         return self._apply_lifecycle(result, lifecycle)
+
+    async def get_runtime_config(self, strategy_id: str) -> dict[str, Any]:
+        """Settings for the message path: the last known ones, refreshed in the background.
+
+        ``get_config`` can wait minutes on a slow data-manager (30 s per try, four tries).
+        Awaiting it for each message stopped every consumer worker until the queue was full
+        and messages were dropped (#306). Only a strategy that was never read waits here, for
+        a bounded time; ``log_resolved_configs`` reads them all before the consumer starts.
+        """
+        known = self._runtime.get(strategy_id)
+        if known and time.monotonic() - known[1] < RUNTIME_REFRESH_SECONDS:
+            return known[0]
+        task = self._runtime_tasks.get(strategy_id)
+        if task is None or task.done():
+            task = asyncio.create_task(self._refresh_runtime(strategy_id))
+            self._runtime_tasks[strategy_id] = task
+        if known:
+            return known[0]
+        await asyncio.wait_for(asyncio.shield(task), timeout=RUNTIME_FIRST_READ_SECONDS)
+        return self._runtime[strategy_id][0]
+
+    async def _refresh_runtime(self, strategy_id: str) -> None:
+        """Read the settings again until no change was saved while reading them."""
+        try:
+            while True:
+                changes = self._runtime_changes.get(strategy_id, 0)
+                config = await self.get_config(strategy_id)
+                if changes == self._runtime_changes.get(strategy_id, 0):
+                    self._runtime[strategy_id] = (config, time.monotonic())
+                    return
+                # The read may have cached what was there before the change.
+                self._cache.pop(self._make_cache_key(strategy_id, None), None)
+                self._lifecycle_cache.pop(strategy_id, None)
+        except Exception as e:
+            logger.warning("Settings refresh failed for %s: %s", strategy_id, e)
+            known = self._runtime.get(strategy_id)
+            if known:
+                self._runtime[strategy_id] = (known[0], time.monotonic())
+
+    def _runtime_changed(self, strategy_id: str, enabled: bool | None = None) -> None:
+        """A change was saved: re-read on the next message; a pause or resume applies at once."""
+        self._runtime_changes[strategy_id] = (
+            self._runtime_changes.get(strategy_id, 0) + 1
+        )
+        known = self._runtime.get(strategy_id)
+        if known:
+            config = known[0]
+            if enabled is not None:
+                parameters = {**(config.get("parameters") or {}), "enabled": enabled}
+                config = {**config, "parameters": parameters}
+            self._runtime[strategy_id] = (config, float("-inf"))
 
     @staticmethod
     def _apply_lifecycle(config: dict[str, Any], lifecycle: dict[str, Any] | None):
@@ -450,6 +519,7 @@ class StrategyConfigManager:
             return False, None, None
         self._cache.pop(self._make_cache_key(strategy_id, None), None)
         self._lifecycle_cache.pop(strategy_id, None)
+        self._runtime_changed(strategy_id, enabled=state == "running")
         return True, {"strategy_id": strategy_id, **document}, None
 
     def _doc_to_config_result(
@@ -475,6 +545,7 @@ class StrategyConfigManager:
         """Log the resolved configuration source for every runtime strategy."""
         for strategy_id in list_all_strategies():
             config = await self.get_config(strategy_id)
+            self._runtime[strategy_id] = (config, time.monotonic())
             logger.info(
                 "Strategy configuration resolved",
                 extra={
@@ -642,6 +713,7 @@ class StrategyConfigManager:
             cache_key = self._make_cache_key(strategy_id, symbol)
             if cache_key in self._cache:
                 del self._cache[cache_key]
+            self._runtime_changed(strategy_id)
 
             if not audit_id:
                 self._record_audit_failure(strategy_id, symbol)
@@ -762,6 +834,7 @@ class StrategyConfigManager:
             cache_key = self._make_cache_key(strategy_id, symbol)
             if cache_key in self._cache:
                 del self._cache[cache_key]
+            self._runtime_changed(strategy_id)
 
             # Record configuration change metric
             metrics = initialize_metrics()
@@ -839,6 +912,7 @@ class StrategyConfigManager:
             cache_key = self._make_cache_key(strategy_id, symbol)
             if cache_key in self._cache:
                 del self._cache[cache_key]
+            self._runtime_changed(strategy_id)
 
             if audit_failed:
                 self._record_audit_failure(strategy_id, symbol)

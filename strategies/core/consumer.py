@@ -111,6 +111,7 @@ class NATSConsumer:
         self.shutdown_event = asyncio.Event()
         self.message_count = 0
         self.error_count = 0
+        self.dropped_count = 0
         self.error_tracker = WindowedErrorTracker()
         self.last_message_time = None
         self._last_queue_full_warning_at = 0.0
@@ -491,22 +492,27 @@ class NATSConsumer:
             await asyncio.sleep(0)
 
     async def _enqueue_message(self, msg) -> None:
-        """Accept messages without making the NATS reader await processing."""
+        """Accept messages without making the NATS reader await processing.
+
+        Drop policy: when the queue is full the newest message is dropped, counted as
+        ``petrosa_realtime_messages_total{outcome="dropped"}`` and logged every 30 s.
+        """
         try:
             self._message_queue.put_nowait((msg, time.perf_counter()))
         except asyncio.QueueFull:
+            self.dropped_count += 1
             now = time.monotonic()
             if now - self._last_queue_full_warning_at >= 30:
                 self.logger.warning(
                     "Consumer processing queue is full; dropping messages",
                     event_type="consumer_queue_full",
                     queue_size=self._message_queue.maxsize,
-                    dropped_messages=self.error_count + 1,
+                    dropped_messages=self.dropped_count,
                 )
                 self._last_queue_full_warning_at = now
             self.error_count += 1
             self.error_tracker.record_error()
-            self.metrics.record_error("consumer_queue_full")
+            self.metrics.record_dropped()
 
     async def _message_worker(self) -> None:
         """Process queued messages independently from the NATS reader loop."""
@@ -1131,7 +1137,7 @@ class NATSConsumer:
         if self.config_manager is None:
             return True
         try:
-            config = await self.config_manager.get_config(strategy_name)
+            config = await self.config_manager.get_runtime_config(strategy_name)
         except Exception as e:
             self.logger.debug(
                 "Dynamic config lookup failed; using strategy's existing values",
@@ -1283,6 +1289,7 @@ class NATSConsumer:
         return {
             "message_count": self.message_count,
             "error_count": self.error_count,
+            "dropped_count": self.dropped_count,
             "is_running": self.is_running,
             "last_message_time": self.last_message_time,
             "max_processing_time_ms": self.max_processing_time,
