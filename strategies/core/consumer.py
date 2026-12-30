@@ -16,6 +16,7 @@ import nats
 import structlog
 from nats.aio.client import Client as NATSClient
 from nats.aio.subscription import Subscription
+from nats.errors import SlowConsumerError
 from opentelemetry import trace
 
 # Conditional import for CI compatibility
@@ -352,6 +353,11 @@ class NATSConsumer:
             error=str(exception),
             consumer_name=self.consumer_name,
         )
+        if isinstance(exception, SlowConsumerError):
+            # The client calls this once for each message that it dropped.
+            self.dropped_count += 1
+            self.metrics.record_dropped()
+            return
         self.metrics.record_error("nats_error")
 
     async def _on_nats_disconnected(self) -> None:
@@ -1133,18 +1139,22 @@ class NATSConsumer:
         env/defaults) onto matching instance attributes before each processing call.
         Unknown parameter keys (i.e. no matching attribute) are ignored — this only
         ever narrows to parameters the strategy already declares via `constants.py`.
+
+        Returns whether the strategy may run. It may not while its settings are unknown.
         """
         if self.config_manager is None:
             return True
         try:
             config = await self.config_manager.get_runtime_config(strategy_name)
         except Exception as e:
-            self.logger.debug(
-                "Dynamic config lookup failed; using strategy's existing values",
+            self.logger.error(
+                "Settings lookup failed; not running the strategy",
                 strategy=strategy_name,
                 error=str(e),
             )
-            return True
+            return False
+        if config is None:  # never read: the strategy may be disabled (#306)
+            return False
         remap = self._CONFIG_ATTR_REMAP.get(strategy_name, {})
         parameters = config.get("parameters") or {}
         enabled = parameters.get("enabled", True)

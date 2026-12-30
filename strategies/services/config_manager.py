@@ -29,12 +29,13 @@ from strategies.utils.metrics import initialize_metrics
 
 logger = logging.getLogger(__name__)
 
-# How often the message path re-reads a strategy's settings in the background. The
-# reads mostly hit the caches below, so this adds seconds, not a second TTL, to how old
-# the settings can be (#306).
-RUNTIME_REFRESH_SECONDS = 5.0
-# How long the message path waits for settings that were never read before.
-RUNTIME_FIRST_READ_SECONDS = 5.0
+# How often the settings used by the message path are read again in the background, and how
+# soon after a failed read (#306).
+RUNTIME_REFRESH_SECONDS = 60.0
+RUNTIME_RETRY_SECONDS = 5.0
+RUNTIME_FAILURE_LOG_SECONDS = 60.0
+# How long start-up waits for the first read. Strategies without settings stay silent.
+RUNTIME_STARTUP_SECONDS = 30.0
 
 AUDIT_FAILED_MSG = "Configuration changed but audit record could not be written"
 
@@ -71,10 +72,13 @@ class StrategyConfigManager:
         self._lifecycle_cache: dict[str, tuple[dict[str, Any] | None, float]] = {}
         self._lifecycle_cache_lock = asyncio.Lock()
 
-        # Last resolved settings per strategy, served to the message path without waiting
-        # on data-manager: strategy_id -> (config, time.monotonic() of the read).
-        self._runtime: dict[str, tuple[dict[str, Any], float]] = {}
-        self._runtime_tasks: dict[str, asyncio.Task] = {}
+        # Last settings read per strategy, served to the message path without waiting on
+        # data-manager. Times are time.monotonic().
+        self._runtime: dict[str, dict[str, Any]] = {}
+        self._runtime_read_at: dict[str, float] = {}
+        self._runtime_next_read: dict[str, float] = {}
+        self._runtime_next_log: dict[str, float] = {}
+        self._runtime_tasks: dict[str, asyncio.Task[None]] = {}
         self._runtime_changes: dict[str, int] = {}
 
         # Background tasks
@@ -252,95 +256,124 @@ class StrategyConfigManager:
                 result["load_time_ms"] = (time.time() - start_time) * 1000
                 return self._apply_lifecycle(result, lifecycle)
 
-        # Try environment variables (backward compatibility)
-        env_params = self._get_from_environment(strategy_id)
-        if env_params:
-            result = {
-                "parameters": env_params,
-                "version": 0,
-                "source": "environment",
-                "is_override": False,
-                "created_at": None,
-                "updated_at": None,
-            }
-            self._set_cache(cache_key, result)
-            result["cache_hit"] = False
-            result["load_time_ms"] = (time.time() - start_time) * 1000
-            return self._apply_lifecycle(result, lifecycle)
-
-        # Use hardcoded defaults
-        defaults = get_strategy_defaults(strategy_id)
-        result = {
-            "parameters": defaults,
-            "version": 0,
-            "source": "default",
-            "is_override": False,
-            "created_at": None,
-            "updated_at": None,
-        }
+        result = self._config_without_document(strategy_id)
         self._set_cache(cache_key, result)
         result["cache_hit"] = False
         result["load_time_ms"] = (time.time() - start_time) * 1000
         return self._apply_lifecycle(result, lifecycle)
 
-    async def get_runtime_config(self, strategy_id: str) -> dict[str, Any]:
-        """Settings for the message path: the last known ones, refreshed in the background.
+    def _config_without_document(self, strategy_id: str) -> dict[str, Any]:
+        """Environment variables (backward compatibility), else the hardcoded defaults."""
+        env_params = self._get_from_environment(strategy_id)
+        return {
+            "parameters": env_params or dict(get_strategy_defaults(strategy_id)),
+            "version": 0,
+            "source": "environment" if env_params else "default",
+            "is_override": False,
+            "created_at": None,
+            "updated_at": None,
+        }
 
-        ``get_config`` can wait minutes on a slow data-manager (30 s per try, four tries).
-        Awaiting it for each message stopped every consumer worker until the queue was full
-        and messages were dropped (#306). Only a strategy that was never read waits here, for
-        a bounded time; ``log_resolved_configs`` reads them all before the consumer starts.
+    async def get_runtime_config(self, strategy_id: str) -> dict[str, Any] | None:
+        """Settings for the message path: the last ones read, refreshed in the background.
+
+        Never waits: ``get_config`` can take minutes on a slow data-manager, and awaiting it
+        for each message filled the queue until messages were dropped (#306).
+
+        None means the settings were never read. The strategy may be disabled, so the caller
+        must not run it. A failed refresh keeps the last settings that were read.
         """
-        known = self._runtime.get(strategy_id)
-        if known and time.monotonic() - known[1] < RUNTIME_REFRESH_SECONDS:
-            return known[0]
+        if time.monotonic() >= self._runtime_next_read.get(strategy_id, float("-inf")):
+            self._start_runtime_refresh(strategy_id)
+        return self._runtime.get(strategy_id)
+
+    def _start_runtime_refresh(self, strategy_id: str) -> asyncio.Task[None]:
         task = self._runtime_tasks.get(strategy_id)
         if task is None or task.done():
             task = asyncio.create_task(self._refresh_runtime(strategy_id))
             self._runtime_tasks[strategy_id] = task
-        if known:
-            return known[0]
-        await asyncio.wait_for(asyncio.shield(task), timeout=RUNTIME_FIRST_READ_SECONDS)
-        return self._runtime[strategy_id][0]
+        return task
 
     async def _refresh_runtime(self, strategy_id: str) -> None:
         """Read the settings again until no change was saved while reading them."""
         try:
             while True:
                 changes = self._runtime_changes.get(strategy_id, 0)
-                config = await self.get_config(strategy_id)
+                config = await self._read_runtime_config(strategy_id)
                 if changes == self._runtime_changes.get(strategy_id, 0):
-                    self._runtime[strategy_id] = (config, time.monotonic())
-                    return
-                # The read may have cached what was there before the change.
-                self._cache.pop(self._make_cache_key(strategy_id, None), None)
-                self._lifecycle_cache.pop(strategy_id, None)
+                    break
         except Exception as e:
-            logger.warning("Settings refresh failed for %s: %s", strategy_id, e)
-            known = self._runtime.get(strategy_id)
-            if known:
-                self._runtime[strategy_id] = (known[0], time.monotonic())
+            self._runtime_next_read[strategy_id] = (
+                time.monotonic() + RUNTIME_RETRY_SECONDS
+            )
+            self._log_runtime_failure(strategy_id, e)
+            return
+        now = time.monotonic()
+        self._runtime[strategy_id] = config
+        self._runtime_read_at[strategy_id] = now
+        self._runtime_next_read[strategy_id] = now + RUNTIME_REFRESH_SECONDS
+
+    async def _read_runtime_config(self, strategy_id: str) -> dict[str, Any]:
+        """Resolve the settings from data-manager, raising when they cannot be read.
+
+        ``get_config`` answers defaults when a read fails, and defaults are enabled.
+        """
+        if self.mongodb_client is None:
+            return await self.get_config(strategy_id)
+        if not await self._ensure_store_connected():
+            raise ConnectionError("data-manager is not available")
+        lifecycle, document = await self.mongodb_client.read_strategy_settings(
+            strategy_id
+        )
+        if lifecycle:
+            lifecycle = await self._resume_expired_lifecycle(strategy_id, lifecycle)
+        if document:
+            config = self._doc_to_config_result(document, "mongodb", False)
+        else:
+            config = self._config_without_document(strategy_id)
+        return self._apply_lifecycle(config, lifecycle)
+
+    def _log_runtime_failure(self, strategy_id: str, error: Exception) -> None:
+        """Say what the strategy runs on now, at most once a minute per strategy."""
+        now = time.monotonic()
+        if now < self._runtime_next_log.get(strategy_id, float("-inf")):
+            return
+        self._runtime_next_log[strategy_id] = now + RUNTIME_FAILURE_LOG_SECONDS
+        read_at = self._runtime_read_at.get(strategy_id)
+        if read_at is None:
+            logger.error(
+                "Settings of %s were never read; it sends no signals until they are: %s",
+                strategy_id,
+                error,
+            )
+        else:
+            logger.error(
+                "Settings refresh failed for %s; keeping the ones read %.0f s ago: %s",
+                strategy_id,
+                now - read_at,
+                error,
+            )
 
     def _runtime_changed(self, strategy_id: str, enabled: bool | None = None) -> None:
         """A change was saved: re-read on the next message; a pause or resume applies at once."""
         self._runtime_changes[strategy_id] = (
             self._runtime_changes.get(strategy_id, 0) + 1
         )
+        self._runtime_next_read.pop(strategy_id, None)
         known = self._runtime.get(strategy_id)
-        if known:
-            config = known[0]
-            if enabled is not None:
-                parameters = {**(config.get("parameters") or {}), "enabled": enabled}
-                config = {**config, "parameters": parameters}
-            self._runtime[strategy_id] = (config, float("-inf"))
+        if known and enabled is not None:
+            parameters = {**(known.get("parameters") or {}), "enabled": enabled}
+            self._runtime[strategy_id] = {**known, "parameters": parameters}
 
     @staticmethod
     def _apply_lifecycle(config: dict[str, Any], lifecycle: dict[str, Any] | None):
         """Expose lifecycle state through the deprecated enabled alias."""
         if lifecycle and lifecycle.get("state"):
-            config.setdefault("parameters", {})["enabled"] = (
-                lifecycle["state"] == "running"
-            )
+            # A copy: these can be the shared defaults or a cached config.
+            config["parameters"] = {
+                **(config.get("parameters") or {}),
+                "enabled": lifecycle["state"] == "running",
+            }
         return config
 
     @staticmethod
@@ -522,6 +555,13 @@ class StrategyConfigManager:
         self._runtime_changed(strategy_id, enabled=state == "running")
         return True, {"strategy_id": strategy_id, **document}, None
 
+    @staticmethod
+    def _iso(value: Any) -> str | None:
+        """Dates arrive from data-manager as text."""
+        if isinstance(value, datetime):
+            return value.isoformat()
+        return str(value) if value else None
+
     def _doc_to_config_result(
         self, doc: dict[str, Any], source: str, is_override: bool
     ) -> dict[str, Any]:
@@ -533,19 +573,25 @@ class StrategyConfigManager:
             "version": doc.get("version", 1),
             "source": source,
             "is_override": is_override,
-            "created_at": (
-                doc.get("created_at").isoformat() if doc.get("created_at") else None
-            ),
-            "updated_at": (
-                doc.get("updated_at").isoformat() if doc.get("updated_at") else None
-            ),
+            "created_at": self._iso(doc.get("created_at")),
+            "updated_at": self._iso(doc.get("updated_at")),
         }
 
     async def log_resolved_configs(self) -> None:
         """Log the resolved configuration source for every runtime strategy."""
-        for strategy_id in list_all_strategies():
-            config = await self.get_config(strategy_id)
-            self._runtime[strategy_id] = (config, time.monotonic())
+        strategy_ids = list_all_strategies()
+        await asyncio.wait(
+            [self._start_runtime_refresh(strategy_id) for strategy_id in strategy_ids],
+            timeout=RUNTIME_STARTUP_SECONDS,
+        )
+        for strategy_id in strategy_ids:
+            config = self._runtime.get(strategy_id)
+            if config is None:
+                logger.error(
+                    "Settings of %s not read at start-up; it sends no signals until they are",
+                    strategy_id,
+                )
+                continue
             logger.info(
                 "Strategy configuration resolved",
                 extra={

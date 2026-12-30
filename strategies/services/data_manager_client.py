@@ -88,6 +88,28 @@ class DataManagerClient:
 
     # Configuration Management Methods
 
+    async def read_strategy_settings(
+        self, strategy_id: str
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """Read the lifecycle and settings documents, raising when a read fails.
+
+        The getters below answer None both for "not stored" and for a failed read. Whoever
+        decides if a strategy may run needs to tell the two apart (#306).
+        """
+        documents: list[dict[str, Any] | None] = []
+        for collection in ("strategy_lifecycle_states", "strategy_configs_global"):
+            result = await self._client.query(
+                database="mongodb",
+                collection=collection,
+                filter={"strategy_id": strategy_id},
+                limit=1,
+            )
+            rows = result.get("data")
+            if not isinstance(rows, list):
+                raise ValueError(f"unexpected answer for {collection}")
+            documents.append(rows[0] if rows else None)
+        return documents[0], documents[1]
+
     async def get_lifecycle_state(self, strategy_id: str) -> dict[str, Any] | None:
         """Read a strategy lifecycle document from the dedicated collection."""
         try:
