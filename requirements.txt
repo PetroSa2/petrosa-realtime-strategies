@@ -243,7 +243,7 @@ opentelemetry-util-http==0.67b1
     #   opentelemetry-instrumentation-wsgi
 packaging==26.4
     # via opentelemetry-instrumentation
-petrosa-otel==1.2.1
+petrosa-otel==1.2.2
     # via petrosa-realtime-strategies
 prometheus-client==0.26.0
     # via petrosa-realtime-strategies
