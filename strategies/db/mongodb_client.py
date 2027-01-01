@@ -109,10 +109,14 @@ class MongoDBClient:
         return await self.data_manager_client.create_audit_record(audit_data)
 
     async def get_audit_trail(
-        self, strategy_id: str, symbol: str | None = None, limit: int = 100
+        self,
+        strategy_id: str,
+        symbol: str | None = None,
+        limit: int = 100,
+        exact_scope: bool = False,
     ) -> list[dict[str, Any]]:
         return await self.data_manager_client.get_audit_trail(
-            strategy_id, symbol, limit
+            strategy_id, symbol, limit, exact_scope
         )
 
     async def get_audit_record_by_id(self, audit_id: str) -> dict[str, Any] | None:
