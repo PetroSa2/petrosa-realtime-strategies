@@ -1,7 +1,7 @@
 import logging
 from datetime import UTC, datetime
 from typing import Any
-from unittest.mock import AsyncMock
+from unittest.mock import AsyncMock, patch
 
 import httpx
 import pytest
@@ -197,20 +197,37 @@ async def test_collection_mutation_routes_preserve_request_shapes(monkeypatch):
         {"updated_count": 0, "upserted": True},
     ],
 )
-async def test_strategy_upserts_accept_current_update_response_fields(result):
+async def test_lifecycle_upsert_accepts_current_update_response_fields(
+    result: dict[str, Any],
+) -> None:
     client = StrategyClient("https://data-manager.test")
-    client._client.update = AsyncMock(return_value=result)
-    client._client.query = AsyncMock(return_value={"data": []})
+    update = AsyncMock(return_value=result)
     try:
-        lifecycle = await client.upsert_lifecycle_state(
-            "strategy", {"state": "running"}
-        )
-        global_config = await client.upsert_global_config("strategy", {}, {})
-        symbol_config = await client.upsert_symbol_config("strategy", "BTCUSDT", {}, {})
+        with patch.object(client._client, "update", update):
+            lifecycle = await client.upsert_lifecycle_state(
+                "strategy", {"state": "running"}
+            )
     finally:
         await client.disconnect()
 
     assert lifecycle == "strategy"
+
+
+@pytest.mark.asyncio
+async def test_config_updates_accept_current_update_response_fields() -> None:
+    client = StrategyClient("https://data-manager.test")
+    update = AsyncMock(return_value={"updated_count": 1, "upserted": False})
+    try:
+        with patch.object(client._client, "update", update):
+            global_config = await client.upsert_global_config(
+                "strategy", {}, {}, {"version": 1}
+            )
+            symbol_config = await client.upsert_symbol_config(
+                "strategy", "BTCUSDT", {}, {}, {"version": 1}
+            )
+    finally:
+        await client.disconnect()
+
     assert global_config == "strategy"
     assert symbol_config == "strategy:BTCUSDT"
 

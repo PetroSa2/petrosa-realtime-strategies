@@ -33,6 +33,7 @@ from strategies.market_logic.defaults import (
     get_strategy_metadata,
 )
 from strategies.services.config_manager import StrategyConfigManager
+from strategies.services.data_manager_client import ConfigConflictError
 
 logger = logging.getLogger(__name__)
 
@@ -72,6 +73,16 @@ def get_config_manager() -> StrategyConfigManager:
             detail="Configuration manager not initialized",
         )
     return _config_manager
+
+
+def _save_error(errors: list[str]) -> dict[str, Any]:
+    """A save lost to another write is not a refused value: the same request can be sent again."""
+    lost = str(ConfigConflictError()) in errors
+    return {
+        "code": "CONFIG_CONFLICT" if lost else "VALIDATION_ERROR",
+        "message": errors[0] if lost else "Validation failed",
+        "details": {"errors": errors},
+    }
 
 
 def _lifecycle_payload(strategy_id: str, state: dict[str, Any]) -> dict[str, Any]:
@@ -358,11 +369,7 @@ async def update_global_config(
         if not success:
             return APIResponse(
                 success=False,
-                error={
-                    "code": "VALIDATION_ERROR",
-                    "message": "Validation failed",
-                    "details": {"errors": errors},
-                },
+                error=_save_error(errors),
             )
 
         if request.validate_only:
@@ -416,11 +423,7 @@ async def update_symbol_config(
         if not success:
             return APIResponse(
                 success=False,
-                error={
-                    "code": "VALIDATION_ERROR",
-                    "message": "Validation failed",
-                    "details": {"errors": errors},
-                },
+                error=_save_error(errors),
             )
 
         if request.validate_only:

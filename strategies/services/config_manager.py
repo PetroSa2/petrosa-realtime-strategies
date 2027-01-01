@@ -25,6 +25,7 @@ from strategies.market_logic.defaults import (
     validate_parameters,
 )
 from strategies.models.strategy_config import StrategyConfig, StrategyConfigAudit
+from strategies.services.data_manager_client import ConfigConflictError
 from strategies.utils.metrics import initialize_metrics
 
 logger = logging.getLogger(__name__)
@@ -661,6 +662,15 @@ class StrategyConfigManager:
         # Only return if we found env vars (not empty dict)
         return env_params if env_params else {}
 
+    async def _read_stored_config(
+        self, strategy_id: str, symbol: str | None
+    ) -> dict[str, Any] | None:
+        if not await self._ensure_store_connected():
+            return None
+        if symbol:
+            return await self.mongodb_client.get_symbol_config(strategy_id, symbol)
+        return await self.mongodb_client.get_global_config(strategy_id)
+
     async def set_config(
         self,
         strategy_id: str,
@@ -669,6 +679,7 @@ class StrategyConfigManager:
         symbol: str | None = None,
         reason: str | None = None,
         validate_only: bool = False,
+        expected_version: int | None = None,
     ) -> tuple[bool, StrategyConfig | None, list[str]]:
         """
         Set strategy configuration.
@@ -680,6 +691,7 @@ class StrategyConfigManager:
             symbol: Trading symbol (None for global)
             reason: Reason for the change
             validate_only: If True, only validate without saving
+            expected_version: Save only over this stored version (0: nothing stored)
 
         Returns:
             Tuple of (success, config, errors)
@@ -705,15 +717,13 @@ class StrategyConfigManager:
 
         try:
             # Get existing config for version increment
-            existing_config = None
-            if symbol:
-                existing_config = await self.mongodb_client.get_symbol_config(
-                    strategy_id, symbol
-                )
-            else:
-                existing_config = await self.mongodb_client.get_global_config(
-                    strategy_id
-                )
+            existing_config = await self._read_stored_config(strategy_id, symbol)
+
+            if (
+                expected_version is not None
+                and (existing_config or {}).get("version", 0) != expected_version
+            ):
+                raise ConfigConflictError
 
             # Create new config
             version = (existing_config.get("version", 0) + 1) if existing_config else 1
@@ -740,11 +750,11 @@ class StrategyConfigManager:
 
             if symbol:
                 config_id = await self.mongodb_client.upsert_symbol_config(
-                    strategy_id, symbol, parameters, metadata
+                    strategy_id, symbol, parameters, metadata, existing_config
                 )
             else:
                 config_id = await self.mongodb_client.upsert_global_config(
-                    strategy_id, parameters, metadata
+                    strategy_id, parameters, metadata, existing_config
                 )
 
             if not config_id:
@@ -805,6 +815,14 @@ class StrategyConfigManager:
 
             return True, new_config, []
 
+        except ConfigConflictError as e:
+            logger.warning(
+                "Config of %s not saved: another write came first", strategy_id
+            )
+            # The stored settings are newer than the cached ones.
+            self._cache.pop(self._make_cache_key(strategy_id, symbol), None)
+            self._runtime_changed(strategy_id)
+            return False, None, [str(e)]
         except Exception as e:
             logger.error(f"Error setting config: {e}")
             return False, None, [str(e)]
@@ -844,6 +862,7 @@ class StrategyConfigManager:
         """
         # Determine configuration to restore
         config_to_restore = None
+        expected_version = None
         scope = f"symbol {symbol}" if symbol else "global settings"
 
         if rollback_id:
@@ -873,7 +892,10 @@ class StrategyConfigManager:
                     ],
                 )
         else:
-            # Default to previous
+            # Default to previous. That is only right while the version read here, before the
+            # history, is the stored one (#315).
+            current = await self._read_stored_config(strategy_id, symbol)
+            expected_version = (current or {}).get("version", 0)
             config_to_restore = await self.get_previous_config(strategy_id, symbol)
             if not config_to_restore:
                 return (
@@ -903,6 +925,7 @@ class StrategyConfigManager:
             changed_by=changed_by,
             symbol=symbol,
             reason=rollback_reason,
+            expected_version=expected_version,
         )
 
         # Explicit cache invalidation on success
