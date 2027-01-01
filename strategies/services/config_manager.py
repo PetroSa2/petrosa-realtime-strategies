@@ -41,6 +41,7 @@ RUNTIME_MAX_AGE_SECONDS = 900.0
 RUNTIME_STARTUP_SECONDS = 30.0
 
 AUDIT_FAILED_MSG = "Configuration changed but audit record could not be written"
+NOT_SWITCHED_ON_MSG = "Settings saved, but the strategy was not switched on"
 
 
 class StrategyConfigManager:
@@ -704,10 +705,14 @@ class StrategyConfigManager:
         if validate_only:
             return True, None, []
 
-        if "enabled" in parameters:
-            lifecycle_state = "running" if parameters["enabled"] else "paused"
+        # A pause is stored before the settings, so it holds when their save loses. Switching
+        # on comes after them, so a save that lost never switches a strategy on (#315).
+        state_before = None
+        if parameters.get("enabled"):
+            state_before = await self._read_lifecycle_state_again(strategy_id)
+        elif "enabled" in parameters:
             ok, _, _ = await self.set_lifecycle_state(
-                strategy_id, lifecycle_state, changed_by, reason
+                strategy_id, "paused", changed_by, reason
             )
             if not ok:
                 return False, None, ["Lifecycle state could not be saved"]
@@ -802,6 +807,11 @@ class StrategyConfigManager:
                 self._record_audit_failure(strategy_id, symbol)
                 return False, None, [AUDIT_FAILED_MSG]
 
+            if parameters.get("enabled") and not await self._switch_on(
+                strategy_id, state_before, changed_by, reason
+            ):
+                return False, None, [NOT_SWITCHED_ON_MSG]
+
             # Record configuration change metric
             metrics = initialize_metrics()
             if metrics:
@@ -821,11 +831,40 @@ class StrategyConfigManager:
             )
             # The stored settings are newer than the cached ones.
             self._cache.pop(self._make_cache_key(strategy_id, symbol), None)
+            self._lifecycle_cache.pop(strategy_id, None)
             self._runtime_changed(strategy_id)
             return False, None, [str(e)]
         except Exception as e:
             logger.error(f"Error setting config: {e}")
             return False, None, [str(e)]
+
+    async def _read_lifecycle_state_again(
+        self, strategy_id: str
+    ) -> dict[str, Any] | None:
+        """Another pod may have paused since this one cached the state."""
+        self._lifecycle_cache.pop(strategy_id, None)
+        return await self.get_lifecycle_state(strategy_id)
+
+    async def _switch_on(
+        self,
+        strategy_id: str,
+        state_before: dict[str, Any] | None,
+        changed_by: str,
+        reason: str | None,
+    ) -> bool:
+        """Switch on, unless a pause landed while the settings were being saved."""
+        current = await self._read_lifecycle_state_again(strategy_id)
+        if current and current.get("state") == "running":
+            return True
+        if current != state_before:
+            logger.warning("%s not switched on: its state has changed", strategy_id)
+            return False
+        # shortcut: a pause between this read and the write is replaced, until data-manager
+        # offers a conditional state write.
+        ok, _, _ = await self.set_lifecycle_state(
+            strategy_id, "running", changed_by, reason
+        )
+        return ok
 
     def _record_audit_failure(self, strategy_id: str, symbol: str | None) -> None:
         """Count and log a config change whose audit row was not written (#302)."""

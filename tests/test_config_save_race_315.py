@@ -6,6 +6,7 @@ client is replaced, by a store that answers as the gateway of data-manager does.
 
 import json
 from collections.abc import Callable, Iterator
+from datetime import UTC, datetime
 from typing import Any
 from unittest.mock import patch
 
@@ -15,7 +16,10 @@ from fastapi.testclient import TestClient
 
 from strategies.api import config_routes
 from strategies.db.mongodb_client import MongoDBClient
-from strategies.services.config_manager import StrategyConfigManager
+from strategies.services.config_manager import (
+    NOT_SWITCHED_ON_MSG,
+    StrategyConfigManager,
+)
 
 STRATEGY = "iceberg_detector"
 KEY = "min_refill_count"
@@ -35,6 +39,7 @@ class Gateway:
         self.before_write: Callable[[], None] | None = None
         self.lose_answers = 0
         self.fail_reads = 0
+        self.refuse_states = False
 
     def rows(
         self, collection: str, filter: dict[str, Any] | None = None
@@ -90,6 +95,8 @@ class Gateway:
         upsert: bool = False,
     ) -> dict[str, Any]:
         self._write(collection)
+        if collection == STATES and self.refuse_states:
+            raise ConnectionError("write failed")
 
         def send() -> dict[str, Any]:
             rows = self.rows(collection, filter)
@@ -130,6 +137,26 @@ class Gateway:
             "changed_by": "somebody else",
         }
         self.data[collection] = [*others, doc]
+
+    def pause(self) -> None:
+        """The state another pod writes for a pause."""
+        self.data[STATES] = [
+            {
+                "strategy_id": STRATEGY,
+                "state": "paused",
+                "changed_by": "petrosa-cio:lifecycle",
+                "changed_at": datetime.now(UTC).isoformat(),
+                "expires_at": None,
+            }
+        ]
+
+    def save_off(self, version: int) -> None:
+        """The settings that follow when the pause was sent as a setting."""
+        self.put(None, 3, version)
+        self.rows(GLOBAL)[0]["parameters"]["enabled"] = False
+
+    def states(self) -> list[str]:
+        return [row["state"] for row in self.rows(STATES)]
 
     def saved(self, symbol: str | None) -> list[tuple[int, int]]:
         rows = self.rows(SYMBOL if symbol else GLOBAL)
@@ -305,3 +332,123 @@ def test_pause_holds_when_a_config_save_loses(
     config = api.get(f"{URL}/config").json()["data"]
     assert config["parameters"]["enabled"] is False
     assert config["version"] == 5
+
+
+@pytest.mark.parametrize("paused_before", [False, True])
+def test_save_that_lost_to_a_pause_does_not_switch_on(
+    api: TestClient, gateway: Gateway, paused_before: bool
+) -> None:
+    gateway.put(None, 3, version=1)
+    if paused_before:
+        gateway.pause()
+
+    def other_pod() -> None:
+        if not paused_before:
+            gateway.pause()
+        gateway.save_off(version=2)
+
+    gateway.before_write = other_pod
+
+    answer = save(api, None, enabled=True)
+
+    assert answer["error"]["code"] == "CONFIG_CONFLICT"
+    assert gateway.states() == ["paused"]
+    assert gateway.rows(GLOBAL)[0]["parameters"]["enabled"] is False
+    assert api.get(f"{URL}/state").json()["data"]["state"] == "paused"
+
+
+def test_rollback_that_lost_to_a_pause_does_not_switch_on(
+    api: TestClient, gateway: Gateway
+) -> None:
+    for value in (5, 6):
+        assert save(api, None, enabled=True, **{KEY: value})["success"] is True
+    read_history = gateway.query
+
+    async def query(**kwargs: Any) -> dict[str, Any]:
+        answer = await read_history(**kwargs)
+        if kwargs["collection"] == AUDIT:
+            gateway.pause()
+            gateway.save_off(version=3)
+        return answer
+
+    with patch.object(gateway, "query", query):
+        answer = api.post(f"{URL}/rollback", json={"changed_by": "me"}).json()
+
+    assert answer["success"] is False
+    assert gateway.states() == ["paused"]
+    assert gateway.rows(GLOBAL)[0]["parameters"]["enabled"] is False
+
+
+@SCOPES
+@pytest.mark.parametrize("paused_before", [False, True])
+def test_pause_that_lands_during_a_save_holds(
+    api: TestClient, gateway: Gateway, symbol: str | None, paused_before: bool
+) -> None:
+    """The pause of CIO changes only the state, so the settings are saved."""
+    if paused_before:
+        gateway.pause()
+    gateway.before_write = gateway.pause
+
+    answer = save(api, symbol, enabled=True)
+
+    assert answer["success"] is False
+    assert answer["error"]["details"]["errors"] == [NOT_SWITCHED_ON_MSG]
+    assert len(gateway.rows(SYMBOL if symbol else GLOBAL)) == 1
+    assert gateway.states() == ["paused"]
+
+
+def test_pause_of_another_pod_is_seen_behind_the_cached_state(
+    api: TestClient, gateway: Gateway
+) -> None:
+    assert save(api, None, enabled=True)["success"] is True
+    assert api.get(f"{URL}/state").json()["data"]["state"] == "running"
+    gateway.pause()
+
+    assert save(api, None, enabled=True)["success"] is True
+
+    assert gateway.states() == ["running"]
+
+
+def test_refused_switch_on_says_that_the_settings_are_saved(
+    api: TestClient, gateway: Gateway
+) -> None:
+    gateway.pause()
+    gateway.refuse_states = True
+
+    answer = save(api, None, enabled=True)
+
+    assert answer["success"] is False
+    assert answer["error"]["details"]["errors"] == [NOT_SWITCHED_ON_MSG]
+    assert gateway.rows(GLOBAL)[0]["version"] == 1
+    assert gateway.states() == ["paused"]
+
+
+def test_switch_on_waits_for_the_audit_record(
+    api: TestClient, gateway: Gateway
+) -> None:
+    gateway.pause()
+
+    async def insert(**kwargs: Any) -> dict[str, Any]:
+        if kwargs["collection"] == AUDIT:
+            raise ConnectionError("write failed")
+        return await Gateway.insert(gateway, **kwargs)
+
+    with patch.object(gateway, "insert", insert):
+        assert save(api, None, enabled=True)["success"] is False
+
+    assert gateway.states() == ["paused"]
+
+
+@SCOPES
+@pytest.mark.parametrize("paused_before", [False, True])
+def test_save_switches_on_and_can_be_repeated(
+    api: TestClient, gateway: Gateway, symbol: str | None, paused_before: bool
+) -> None:
+    if paused_before:
+        gateway.pause()
+
+    for version in (1, 2):
+        answer = save(api, symbol, enabled=True)
+        assert answer["data"]["version"] == version
+
+    assert gateway.states() == ["running"]
