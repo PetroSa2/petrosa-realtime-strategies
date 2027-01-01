@@ -4,8 +4,9 @@ The requests go through the real route, manager and data-manager client. Only th
 client is replaced, by a store that applies the filter, sort and limit it is given.
 """
 
+from collections.abc import Iterator
 from datetime import UTC, datetime, timedelta
-from typing import Any
+from typing import Any, Protocol
 from unittest.mock import patch
 
 import pytest
@@ -141,13 +142,17 @@ class Store:
         return int(rows[0]["parameters"][KEY])
 
 
+class Roll(Protocol):
+    def __call__(self, symbol: str | None = None, **body: Any) -> dict[str, Any]: ...
+
+
 @pytest.fixture
 def store() -> Store:
     return Store()
 
 
 @pytest.fixture
-def api(store: Store):
+def api(store: Store) -> Iterator[TestClient]:
     db = MongoDBClient()
     app = FastAPI()
     app.include_router(config_routes.router)
@@ -159,15 +164,10 @@ def api(store: Store):
 
 
 @pytest.fixture(params=["rollback", "restore"])
-def roll(request: pytest.FixtureRequest, api: TestClient):
+def roll(request: pytest.FixtureRequest, api: TestClient) -> Roll:
     def call(symbol: str | None = None, **body: Any) -> dict[str, Any]:
-        path = next(
-            r.path
-            for r in config_routes.router.routes
-            if r.path.endswith(request.param)
-        )
         response = api.post(
-            path.replace("{strategy_id}", STRATEGY),
+            f"/api/v1/strategies/{STRATEGY}/{request.param}",
             params={} if symbol is None else {"symbol": symbol},
             json={"changed_by": "ops", **body},
         )
@@ -196,14 +196,18 @@ def _refused(answer: dict[str, Any], store: Store, scope: str) -> None:
 
 
 @pytest.mark.parametrize("no_symbol", [None, MISSING])
-def test_global_previous_ignores_a_newer_symbol_change(roll, store, no_symbol):
+def test_global_previous_ignores_a_newer_symbol_change(
+    roll: Roll, store: Store, no_symbol: Any
+) -> None:
     _global_then_symbol(store, no_symbol)
     assert roll()["data"]["parameters"] == {KEY: 3}
     assert (store.saved(None), store.saved("BTCUSDT")) == (3, 8)
 
 
 @pytest.mark.parametrize("no_symbol", [None, MISSING])
-def test_global_version_ignores_an_older_symbol_record(roll, store, no_symbol):
+def test_global_version_ignores_an_older_symbol_record(
+    roll: Roll, store: Store, no_symbol: Any
+) -> None:
     store.setting(None, 4, 2)
     store.audit("BTCUSDT", 1, 7)
     store.audit(no_symbol, 1, 3)
@@ -212,20 +216,20 @@ def test_global_version_ignores_an_older_symbol_record(roll, store, no_symbol):
     assert store.saved(None) == 3
 
 
-def test_global_refuses_the_id_of_a_symbol_record(roll, store):
+def test_global_refuses_the_id_of_a_symbol_record(roll: Roll, store: Store) -> None:
     _, btc = _global_then_symbol(store)
     _refused(roll(rollback_id=btc), store, "global settings")
     assert store.saved(None) == 4
 
 
-def test_symbol_refuses_the_id_of_another_symbol(roll, store):
+def test_symbol_refuses_the_id_of_another_symbol(roll: Roll, store: Store) -> None:
     _, btc = _global_then_symbol(store)
     store.setting("ETHUSDT", 5, 1)
     _refused(roll("ETHUSDT", rollback_id=btc), store, "symbol ETHUSDT")
     assert store.saved("ETHUSDT") == 5
 
 
-def test_symbol_refuses_the_id_of_a_global_record(roll, store):
+def test_symbol_refuses_the_id_of_a_global_record(roll: Roll, store: Store) -> None:
     first, _ = _global_then_symbol(store)
     _refused(roll("BTCUSDT", rollback_id=first), store, "symbol BTCUSDT")
     assert store.saved("BTCUSDT") == 8
@@ -235,7 +239,9 @@ def test_symbol_refuses_the_id_of_a_global_record(roll, store):
 @pytest.mark.parametrize(
     "asked,other", [(None, "BTCUSDT"), ("BTCUSDT", None), ("ETHUSDT", "BTCUSDT")]
 )
-def test_scope_without_records_is_refused(roll, store, body, asked, other):
+def test_scope_without_records_is_refused(
+    roll: Roll, store: Store, body: dict[str, Any], asked: str | None, other: str | None
+) -> None:
     store.audit(other, 1, 7)
     store.audit(other, 2, 8, old=7)
     _refused(roll(asked, **body), store, asked or "global settings")
@@ -245,13 +251,13 @@ def test_scope_without_records_is_refused(roll, store, body, asked, other):
 @pytest.mark.parametrize("by", ["previous", "version", "id"])
 @pytest.mark.parametrize("symbol", [None, "BTCUSDT", "btcusdt", ""])
 def test_own_records_are_used_with_or_without_the_side_field(
-    roll, store, side, by, symbol
-):
+    roll: Roll, store: Store, side: Any, by: str, symbol: str | None
+) -> None:
     scope = symbol.upper() if symbol else None
     store.setting(scope, 4, 2)
     first = store.audit(scope, 1, 3, side=side)
     store.audit(scope, 2, 4, old=3, side=side)
-    body = {
+    body: dict[str, dict[str, Any]] = {
         "previous": {},
         "version": {"target_version": 1},
         "id": {"rollback_id": first},
@@ -261,11 +267,13 @@ def test_own_records_are_used_with_or_without_the_side_field(
 
 
 @pytest.mark.parametrize("by", ["previous", "version", "id"])
-def test_record_that_names_a_side_is_another_scope(roll, store, by):
+def test_record_that_names_a_side_is_another_scope(
+    roll: Roll, store: Store, by: str
+) -> None:
     store.setting("BTCUSDT", 8, 1)
     store.audit("BTCUSDT", 1, 6, side="LONG")
     long = store.audit("BTCUSDT", 2, 7, old=6, side="LONG")
-    body = {
+    body: dict[str, dict[str, Any]] = {
         "previous": {},
         "version": {"target_version": 2},
         "id": {"rollback_id": long},
@@ -273,12 +281,12 @@ def test_record_that_names_a_side_is_another_scope(roll, store, by):
     _refused(roll("BTCUSDT", **body[by]), store, "symbol BTCUSDT")
 
 
-def test_id_of_another_strategy_is_refused(roll, store):
+def test_id_of_another_strategy_is_refused(roll: Roll, store: Store) -> None:
     other = store.audit(None, 1, 7, strategy="spread_liquidity")
     _refused(roll(rollback_id=other), store, "global settings")
 
 
-def test_repeated_version_number_uses_the_newest(roll, store):
+def test_repeated_version_number_uses_the_newest(roll: Roll, store: Store) -> None:
     """Version numbers start at 1 again after a delete."""
     store.setting(None, 5, 2)
     store.audit(None, 1, 3)
@@ -288,7 +296,9 @@ def test_repeated_version_number_uses_the_newest(roll, store):
 
 
 @pytest.mark.parametrize("symbol", [None, "BTCUSDT"])
-def test_saves_and_deletes_write_a_null_side(api, store, symbol):
+def test_saves_and_deletes_write_a_null_side(
+    api: TestClient, store: Store, symbol: str | None
+) -> None:
     url = f"/api/v1/strategies/{STRATEGY}/config" + (f"/{symbol}" if symbol else "")
     body = {"parameters": {KEY: 4}, "changed_by": "ops", "reason": "test"}
     assert api.post(url, json=body).json()["success"] is True
@@ -311,7 +321,7 @@ def test_saves_and_deletes_write_a_null_side(api, store, symbol):
     assert (created["action"], deleted["action"]) == ("CREATE", "DELETE")
 
 
-def test_audit_list_still_shows_every_scope(api, store):
+def test_audit_list_still_shows_every_scope(api: TestClient, store: Store) -> None:
     _global_then_symbol(store)
     store.audit(None, 3, 5, old=4, side=None)
     url = f"/api/v1/strategies/{STRATEGY}/audit"
