@@ -772,6 +772,7 @@ class StrategyConfigManager:
             audit_data = {
                 "strategy_id": audit.strategy_id,
                 "symbol": audit.symbol,
+                "side": None,
                 "action": audit.action,
                 "old_parameters": audit.old_parameters,
                 "new_parameters": audit.new_parameters,
@@ -843,15 +844,18 @@ class StrategyConfigManager:
         """
         # Determine configuration to restore
         config_to_restore = None
+        scope = f"symbol {symbol}" if symbol else "global settings"
 
         if rollback_id:
-            config_to_restore = await self.get_config_by_id(strategy_id, rollback_id)
+            config_to_restore = await self.get_config_by_id(
+                strategy_id, rollback_id, symbol
+            )
             if not config_to_restore:
                 return (
                     False,
                     None,
                     [
-                        f"Configuration with ID {rollback_id} not found for strategy {strategy_id}"
+                        f"Configuration with ID {rollback_id} not found for strategy {strategy_id} ({scope})"
                     ],
                 )
         elif target_version is not None:
@@ -865,7 +869,7 @@ class StrategyConfigManager:
                     False,
                     None,
                     [
-                        f"Configuration version {target_version} not found for {strategy_id}"
+                        f"Configuration version {target_version} not found for {strategy_id} ({scope})"
                     ],
                 )
         else:
@@ -876,7 +880,7 @@ class StrategyConfigManager:
                     False,
                     None,
                     [
-                        f"No previous configuration found for {strategy_id} to rollback to"
+                        f"No previous configuration found for {strategy_id} ({scope}) to rollback to"
                     ],
                 )
 
@@ -965,6 +969,7 @@ class StrategyConfigManager:
                 audit_data = {
                     "strategy_id": strategy_id,
                     "symbol": symbol,
+                    "side": None,
                     "action": "DELETE",
                     "old_parameters": {
                         **existing_config.get("parameters"),
@@ -1051,6 +1056,7 @@ class StrategyConfigManager:
         strategy_id: str,
         symbol: str | None = None,
         limit: int = 100,
+        exact_scope: bool = False,
     ) -> list[StrategyConfigAudit]:
         """
         Get configuration change history.
@@ -1059,6 +1065,7 @@ class StrategyConfigManager:
             strategy_id: Strategy identifier
             symbol: Optional symbol filter
             limit: Maximum number of records to return
+            exact_scope: Without a symbol, return only the global records, not all
 
         Returns:
             List of audit records (most recent first)
@@ -1068,7 +1075,7 @@ class StrategyConfigManager:
 
         try:
             records = await self.mongodb_client.get_audit_trail(
-                strategy_id, symbol, limit
+                strategy_id, symbol, limit, exact_scope
             )
 
             # Convert to StrategyConfigAudit objects
@@ -1102,16 +1109,18 @@ class StrategyConfigManager:
         self, strategy_id: str, symbol: str | None = None
     ) -> dict[str, Any] | None:
         """
-        Get the immediately preceding configuration version.
+        Get the immediately preceding configuration version of one scope.
 
         Args:
             strategy_id: Strategy identifier
-            symbol: Optional symbol filter
+            symbol: Trading symbol (None for global)
 
         Returns:
             Dictionary of configuration values or None if no history exists
         """
-        history = await self.get_audit_history(strategy_id, symbol, limit=2)
+        history = await self.get_audit_trail(
+            strategy_id, symbol, limit=2, exact_scope=True
+        )
         if len(history) < 1:
             return None
 
@@ -1136,32 +1145,16 @@ class StrategyConfigManager:
         # We strip it here for consistency since new_parameters includes it.
         return {k: v for k, v in prev_params.items() if k != "version"}
 
-    async def get_audit_history(
-        self, strategy_id: str, symbol: str | None = None, limit: int = 100
-    ) -> list[StrategyConfigAudit]:
-        """
-        Get configuration change history. Alias for get_audit_trail.
-
-        Args:
-            strategy_id: Strategy identifier
-            symbol: Optional symbol filter
-            limit: Maximum number of records to return
-
-        Returns:
-            List of audit records
-        """
-        return await self.get_audit_trail(strategy_id, symbol, limit)
-
     async def get_config_by_version(
         self, strategy_id: str, version: int, symbol: str | None = None
     ) -> dict[str, Any] | None:
         """
-        Get a specific configuration version from audit history.
+        Get a specific configuration version of one scope from audit history.
 
         Args:
             version: Version number to find
             strategy_id: Strategy identifier
-            symbol: Optional symbol filter
+            symbol: Trading symbol (None for global)
 
         Returns:
             Dictionary of configuration values or None if not found
@@ -1183,7 +1176,7 @@ class StrategyConfigManager:
         return None
 
     async def get_config_by_id(
-        self, strategy_id: str, audit_id: str
+        self, strategy_id: str, audit_id: str, symbol: str | None = None
     ) -> dict[str, Any] | None:
         """
         Get a specific configuration from a specific audit record.
@@ -1191,6 +1184,7 @@ class StrategyConfigManager:
         Args:
             strategy_id: Strategy identifier (for security validation)
             audit_id: Audit record unique identifier
+            symbol: Trading symbol the record must belong to (None for global)
 
         Returns:
             Dictionary of configuration values or None if not found
@@ -1205,6 +1199,15 @@ class StrategyConfigManager:
             if record.get("strategy_id") != strategy_id:
                 logger.warning(
                     f"Security: Audit ID {audit_id} belongs to {record.get('strategy_id')}, not {strategy_id}"
+                )
+                return None
+            if (record.get("symbol") or None) != (symbol or None) or record.get("side"):
+                logger.warning(
+                    "Audit ID %s is of another scope: symbol %s, side %s; asked for symbol %s",
+                    audit_id,
+                    record.get("symbol"),
+                    record.get("side"),
+                    symbol,
                 )
                 return None
 

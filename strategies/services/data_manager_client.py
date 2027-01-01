@@ -425,8 +425,21 @@ class DataManagerClient:
         )
         return None
 
+    @staticmethod
+    def _audit_scope(strategy_id: str, symbol: str | None) -> dict[str, Any]:
+        """Filter for the audit records of exactly one scope (#312).
+
+        Null also matches a record without the field. This service saves no settings per
+        side, so a record that names a side belongs to another scope.
+        """
+        return {"strategy_id": strategy_id, "symbol": symbol or None, "side": None}
+
     async def get_audit_trail(
-        self, strategy_id: str, symbol: str | None = None, limit: int = 100
+        self,
+        strategy_id: str,
+        symbol: str | None = None,
+        limit: int = 100,
+        exact_scope: bool = False,
     ) -> list[dict[str, Any]]:
         """
         Get configuration change history.
@@ -435,13 +448,16 @@ class DataManagerClient:
             strategy_id: Strategy identifier
             symbol: Optional symbol filter
             limit: Maximum number of records to return
+            exact_scope: Without a symbol, return only the global records, not all
 
         Returns:
             List of audit records (most recent first)
         """
         try:
-            filter_dict = {"strategy_id": strategy_id}
-            if symbol:
+            filter_dict: dict[str, Any] = {"strategy_id": strategy_id}
+            if exact_scope:
+                filter_dict = self._audit_scope(strategy_id, symbol)
+            elif symbol:
                 filter_dict["symbol"] = symbol
 
             result = await self._client.query(
@@ -488,28 +504,25 @@ class DataManagerClient:
         self, strategy_id: str, version: int, symbol: str | None = None
     ) -> dict[str, Any] | None:
         """
-        Get a specific audit record by its version.
+        Get the newest audit record of one scope with a version.
 
         Args:
             strategy_id: Strategy identifier
             version: Version number
-            symbol: Optional symbol filter
+            symbol: Trading symbol (None for global)
 
         Returns:
             Audit record or None if not found
         """
         try:
-            filter_dict = {
-                "strategy_id": strategy_id,
-                "new_parameters.version": version,
-            }
-            if symbol:
-                filter_dict["symbol"] = symbol
-
             result = await self._client.query(
                 database="mongodb",
                 collection="strategy_config_audit",
-                filter=filter_dict,
+                filter={
+                    **self._audit_scope(strategy_id, symbol),
+                    "new_parameters.version": version,
+                },
+                sort={"changed_at": -1},
                 limit=1,
             )
 
