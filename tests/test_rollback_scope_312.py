@@ -245,6 +245,7 @@ def test_scope_without_records_is_refused(
     store.audit(other, 1, 7)
     store.audit(other, 2, 8, old=7)
     _refused(roll(asked, **body), store, asked or "global settings")
+    assert store.writes == []
 
 
 @pytest.mark.parametrize("side", [MISSING, None])
@@ -279,11 +280,13 @@ def test_record_that_names_a_side_is_another_scope(
         "id": {"rollback_id": long},
     }
     _refused(roll("BTCUSDT", **body[by]), store, "symbol BTCUSDT")
+    assert store.saved("BTCUSDT") == 8
 
 
 def test_id_of_another_strategy_is_refused(roll: Roll, store: Store) -> None:
     other = store.audit(None, 1, 7, strategy="spread_liquidity")
     _refused(roll(rollback_id=other), store, "global settings")
+    assert store.writes == []
 
 
 def test_repeated_version_number_uses_the_newest(roll: Roll, store: Store) -> None:
