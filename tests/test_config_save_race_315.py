@@ -4,9 +4,10 @@ The requests go through the real route, manager and data-manager client. Only th
 client is replaced, by a store that answers as the gateway of data-manager does.
 """
 
+import asyncio
 import json
 from collections.abc import Callable, Iterator
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 from unittest.mock import patch
 
@@ -18,6 +19,9 @@ from strategies.api import config_routes
 from strategies.db.mongodb_client import MongoDBClient
 from strategies.services.config_manager import (
     NOT_SWITCHED_ON_MSG,
+    ON_NOT_CONFIRMED_MSG,
+    PAUSE_SAVED_MSG,
+    STATE_NOT_READ_MSG,
     StrategyConfigManager,
 )
 
@@ -40,6 +44,7 @@ class Gateway:
         self.lose_answers = 0
         self.fail_reads = 0
         self.refuse_states = False
+        self.fail_state_reads: set[int] = set()  # which of the next reads fail
 
     def rows(
         self, collection: str, filter: dict[str, Any] | None = None
@@ -79,6 +84,11 @@ class Gateway:
         if collection in (GLOBAL, SYMBOL) and self.fail_reads:
             self.fail_reads -= 1
             raise ConnectionError("read failed")
+        if collection == STATES and self.fail_state_reads:
+            failed = 1 in self.fail_state_reads
+            self.fail_state_reads = {n - 1 for n in self.fail_state_reads if n > 1}
+            if failed:
+                raise ConnectionError("read failed")
         rows = self.rows(collection, filter)
         for key, order in (sort or {}).items():
             rows = sorted(rows, key=lambda row: row[key], reverse=order < 0)
@@ -189,6 +199,13 @@ def save(api: TestClient, symbol: str | None, **parameters: Any) -> dict[str, An
         json={"parameters": parameters, "changed_by": "me"},
     )
     return dict(answer.json())
+
+
+def reads_on(api: TestClient) -> bool:
+    """What the strategy itself reads: the stored state first, else the settings."""
+    manager = config_routes.get_config_manager()
+    config = asyncio.run(manager._read_runtime_config(STRATEGY))
+    return bool(config["parameters"].get("enabled", True))
 
 
 @SCOPES
@@ -400,6 +417,7 @@ def test_pause_that_lands_during_a_save_holds(
 def test_pause_of_another_pod_is_seen_behind_the_cached_state(
     api: TestClient, gateway: Gateway
 ) -> None:
+    gateway.pause()
     assert save(api, None, enabled=True)["success"] is True
     assert api.get(f"{URL}/state").json()["data"]["state"] == "running"
     gateway.pause()
@@ -418,7 +436,7 @@ def test_refused_switch_on_says_that_the_settings_are_saved(
     answer = save(api, None, enabled=True)
 
     assert answer["success"] is False
-    assert answer["error"]["details"]["errors"] == [NOT_SWITCHED_ON_MSG]
+    assert answer["error"]["details"]["errors"] == [ON_NOT_CONFIRMED_MSG]
     assert gateway.rows(GLOBAL)[0]["version"] == 1
     assert gateway.states() == ["paused"]
 
@@ -451,4 +469,137 @@ def test_save_switches_on_and_can_be_repeated(
         answer = save(api, symbol, enabled=True)
         assert answer["data"]["version"] == version
 
+    assert gateway.states() == (["running"] if paused_before else [])
+    assert reads_on(api)
+
+
+@pytest.mark.parametrize("paused_before", [False, True])
+@pytest.mark.parametrize("failed", [{1}, {2}, {1, 2}, {1, 2, 3, 4}])
+def test_pause_holds_when_the_state_cannot_be_read(
+    api: TestClient, gateway: Gateway, paused_before: bool, failed: set[int]
+) -> None:
+    gateway.put(None, 3, version=1)
+    if paused_before:
+        gateway.pause()
+    gateway.fail_state_reads = set(failed)
+    gateway.before_write = gateway.pause
+
+    answer = save(api, None, enabled=True)
+
+    first_failed = 1 in failed
+    message = STATE_NOT_READ_MSG if first_failed else ON_NOT_CONFIRMED_MSG
+    assert answer["error"]["details"]["errors"] == [message]
+    assert gateway.rows(GLOBAL)[0]["version"] == (1 if first_failed else 2)
+    assert "running" not in gateway.states()
+    if not first_failed:
+        assert gateway.states() == ["paused"]
+
+
+def test_pause_holds_behind_a_read_that_began_before_it(
+    api: TestClient, gateway: Gateway
+) -> None:
+    """The older read holds the lock of the cache and answers after the pause."""
+    gateway.put(None, 3, version=1)
+    manager = config_routes.get_config_manager()
+    query, insert = gateway.query, gateway.insert
+    slow: list[asyncio.Event] = []
+
+    async def slow_query(**kwargs: Any) -> dict[str, Any]:
+        answer = await query(**kwargs)
+        if kwargs["collection"] == STATES and slow:
+            await slow.pop().wait()
+        return answer
+
+    async def run() -> tuple[bool, Any, list[str]]:
+        older: list[asyncio.Task[Any]] = []
+
+        async def audit(**kwargs: Any) -> dict[str, Any]:
+            release = asyncio.Event()
+            manager._lifecycle_cache.clear()
+            slow.append(release)
+            older.append(asyncio.create_task(manager.get_lifecycle_state(STRATEGY)))
+            await asyncio.sleep(0)
+            assert slow == []
+            gateway.pause()
+            asyncio.get_running_loop().call_later(0.05, release.set)
+            return await insert(**kwargs)
+
+        with patch.object(gateway, "insert", audit):
+            result = await manager.set_config(STRATEGY, {"enabled": True}, "me")
+        await older[0]
+        return result
+
+    with patch.object(gateway, "query", slow_query):
+        saved, _, errors = asyncio.run(run())
+
+    assert (saved, errors) == (False, [NOT_SWITCHED_ON_MSG])
+    assert gateway.states() == ["paused"]
+
+
+@SCOPES
+@pytest.mark.parametrize("states_refused", [False, True])
+def test_strategy_off_only_in_its_settings(
+    api: TestClient, gateway: Gateway, symbol: str | None, states_refused: bool
+) -> None:
+    gateway.save_off(version=1)
+    gateway.refuse_states = states_refused
+
+    answer = save(api, symbol, enabled=True)
+
+    assert answer["success"] is not states_refused
+    assert reads_on(api) is not states_refused
+    if states_refused:
+        assert answer["error"]["details"]["errors"] == [STATE_NOT_READ_MSG]
+        assert gateway.rows(AUDIT) == []
+
+
+def test_strategy_off_only_in_its_settings_stays_off_when_only_the_on_fails(
+    api: TestClient, gateway: Gateway
+) -> None:
+    gateway.save_off(version=1)
+
+    def refuse() -> None:
+        gateway.refuse_states = True
+
+    gateway.before_write = refuse
+
+    answer = save(api, None, enabled=True)
+
+    assert answer["error"]["details"]["errors"] == [ON_NOT_CONFIRMED_MSG]
+    assert gateway.rows(GLOBAL)[0]["version"] == 2
+    assert reads_on(api) is False
+
+
+def test_strategy_that_is_on_by_its_settings_needs_no_state(
+    api: TestClient, gateway: Gateway
+) -> None:
+    gateway.put(None, 3, version=1)
+    gateway.refuse_states = True
+
+    assert save(api, None, enabled=True)["success"] is True
+    assert reads_on(api) is True
+
+
+def test_pause_that_had_run_out_is_switched_on(
+    api: TestClient, gateway: Gateway
+) -> None:
+    gateway.pause()
+    run_out = datetime.now(UTC) - timedelta(minutes=1)
+    gateway.rows(STATES)[0]["expires_at"] = run_out.isoformat()
+
+    assert save(api, None, enabled=True)["success"] is True
     assert gateway.states() == ["running"]
+
+
+def test_lost_pause_save_says_that_the_pause_is_saved(
+    api: TestClient, gateway: Gateway
+) -> None:
+    gateway.put(None, 3, version=1)
+    gateway.before_write = lambda: gateway.put(None, 7, version=2)
+
+    error = save(api, None, enabled=False)["error"]
+
+    assert error["code"] == "CONFIG_CONFLICT"
+    assert error["details"]["errors"][1:] == [PAUSE_SAVED_MSG]
+    assert PAUSE_SAVED_MSG in error["message"]
+    assert reads_on(api) is False

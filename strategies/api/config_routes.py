@@ -80,7 +80,7 @@ def _save_error(errors: list[str]) -> dict[str, Any]:
     lost = str(ConfigConflictError()) in errors
     return {
         "code": "CONFIG_CONFLICT" if lost else "VALIDATION_ERROR",
-        "message": errors[0] if lost else "Validation failed",
+        "message": ". ".join(errors) if lost else "Validation failed",
         "details": {"errors": errors},
     }
 
