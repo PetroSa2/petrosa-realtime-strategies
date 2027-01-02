@@ -82,10 +82,14 @@ class MongoDBClient:
         return await self.data_manager_client.get_symbol_config(strategy_id, symbol)
 
     async def upsert_global_config(
-        self, strategy_id: str, parameters: dict[str, Any], metadata: dict[str, Any]
+        self,
+        strategy_id: str,
+        parameters: dict[str, Any],
+        metadata: dict[str, Any],
+        existing: dict[str, Any] | None = None,
     ) -> str | None:
         return await self.data_manager_client.upsert_global_config(
-            strategy_id, parameters, metadata
+            strategy_id, parameters, metadata, existing
         )
 
     async def upsert_symbol_config(
@@ -94,9 +98,10 @@ class MongoDBClient:
         symbol: str,
         parameters: dict[str, Any],
         metadata: dict[str, Any],
+        existing: dict[str, Any] | None = None,
     ) -> str | None:
         return await self.data_manager_client.upsert_symbol_config(
-            strategy_id, symbol, parameters, metadata
+            strategy_id, symbol, parameters, metadata, existing
         )
 
     async def delete_global_config(self, strategy_id: str) -> bool:

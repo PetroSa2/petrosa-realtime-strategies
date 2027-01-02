@@ -5,6 +5,7 @@ This module provides a client for interacting with the petrosa-data-manager API
 for configuration management and market data access.
 """
 
+import json
 import os
 import uuid
 from datetime import UTC, datetime
@@ -14,6 +15,15 @@ from data_manager_client import DataManagerClient as BaseDataManagerClient
 from data_manager_client.exceptions import ConnectionError
 
 logger = None
+
+
+class ConfigConflictError(Exception):
+    """Another write changed the stored settings since they were read; nothing was saved."""
+
+    def __init__(self) -> None:
+        super().__init__(
+            "Not saved: another change to this configuration came first. Read it again"
+        )
 
 
 def get_logger():
@@ -192,7 +202,7 @@ class DataManagerClient:
             result = await self._client.query(
                 database="mongodb",
                 collection="strategy_configs_symbol",
-                filter={"strategy_id": strategy_id, "symbol": symbol},
+                filter={"strategy_id": strategy_id, "symbol": symbol, "side": None},
                 limit=1,
             )
 
@@ -206,8 +216,83 @@ class DataManagerClient:
             )
             return None
 
+    async def _save_config(
+        self,
+        collection: str,
+        scope: dict[str, Any],
+        parameters: dict[str, Any],
+        metadata: dict[str, Any],
+        existing: dict[str, Any] | None,
+    ) -> bool:
+        """Save settings only if the stored ones are still ``existing`` (#315).
+
+        ``existing`` is the document the change was based on, None when none is stored.
+        The database compares the version and writes in one step. A first save has a fixed
+        ``_id``, the one data-manager gives it too: of two, the database refuses one.
+
+        shortcut: settings deleted and created again between read and write can have the same
+        version. Compare ``updated_at`` too when the gateway compares dates.
+
+        Raises:
+            ConfigConflictError: other settings are stored by now; nothing was saved.
+        """
+        now = datetime.now(UTC)
+        save_id = uuid.uuid4().hex
+        doc = {
+            **scope,
+            "parameters": parameters,
+            "version": ((existing or {}).get("version") or 0) + 1,
+            "created_at": (existing or {}).get("created_at") or now,
+            "updated_at": now,
+            "metadata": {**metadata, "save_id": save_id},
+        }
+
+        async def stored() -> dict[str, Any] | None:
+            result = await self._client.query(
+                database="mongodb", collection=collection, filter=scope, limit=1
+            )
+            rows = result.get("data")
+            if not isinstance(rows, list):
+                raise ValueError(f"unexpected answer for {collection}")
+            return rows[0] if rows else None
+
+        if existing:
+            result = await self._client.update(
+                database="mongodb",
+                collection=collection,
+                filter={**scope, "version": existing.get("version")},
+                data=doc,
+            )
+            if result.get("updated_count", 0) > 0:
+                return True
+        else:
+            # The getters answer None for a failed read too; this read raises.
+            if await stored():
+                raise ConfigConflictError
+            first_id = json.dumps([scope["strategy_id"], scope.get("symbol"), None])
+            result = await self._client.insert(
+                database="mongodb",
+                collection=collection,
+                data={"_id": first_id, **doc},
+            )
+            if result.get("inserted_count", 0) > 0:
+                return True
+
+        # Nothing written: another write came first, or an earlier attempt of this request
+        # was saved and only its answer was lost.
+        current = await stored()
+        if current and (current.get("metadata") or {}).get("save_id") == save_id:
+            return True
+        if current or existing:
+            raise ConfigConflictError
+        return False
+
     async def upsert_global_config(
-        self, strategy_id: str, parameters: dict[str, Any], metadata: dict[str, Any]
+        self,
+        strategy_id: str,
+        parameters: dict[str, Any],
+        metadata: dict[str, Any],
+        existing: dict[str, Any] | None = None,
     ) -> str | None:
         """
         Create or update global configuration.
@@ -216,51 +301,32 @@ class DataManagerClient:
             strategy_id: Strategy identifier
             parameters: Parameter key-value pairs
             metadata: Additional metadata
+            existing: The stored document the change is based on, None for a first save
 
         Returns:
             Configuration ID or None on failure
+
+        Raises:
+            ConfigConflictError: another write came first; nothing was saved
         """
         try:
-            now = datetime.now(UTC)
-
-            # Get existing config to check version
-            existing = await self.get_global_config(strategy_id)
-
-            doc = {
-                "strategy_id": strategy_id,
-                "parameters": parameters,
-                "updated_at": now,
-                "metadata": metadata,
-            }
-
-            if existing:
-                doc["version"] = existing.get("version", 1) + 1
-                doc["created_at"] = existing.get("created_at", now)
-            else:
-                doc["version"] = 1
-                doc["created_at"] = now
-
-            # Use upsert operation
-            result = await self._client.update(
-                database="mongodb",
-                collection="strategy_configs_global",
-                filter={"strategy_id": strategy_id},
-                data=doc,
-                upsert=True,
+            saved = await self._save_config(
+                "strategy_configs_global",
+                {"strategy_id": strategy_id},
+                parameters,
+                metadata,
+                existing,
             )
-
-            if result.get("updated_count", 0) > 0 or result.get("upserted", False):
-                self._logger.info(f"Upserted global config for {strategy_id}")
-                return strategy_id
-            else:
-                self._logger.warning(
-                    f"No changes made to global config for {strategy_id}"
-                )
-                return None
-
+        except ConfigConflictError:
+            raise
         except Exception as e:
             self._logger.error(f"Error upserting global config for {strategy_id}: {e}")
             return None
+        if not saved:
+            self._logger.warning(f"No changes made to global config for {strategy_id}")
+            return None
+        self._logger.info(f"Upserted global config for {strategy_id}")
+        return strategy_id
 
     async def upsert_symbol_config(
         self,
@@ -268,6 +334,7 @@ class DataManagerClient:
         symbol: str,
         parameters: dict[str, Any],
         metadata: dict[str, Any],
+        existing: dict[str, Any] | None = None,
     ) -> str | None:
         """
         Create or update symbol-specific configuration.
@@ -277,54 +344,36 @@ class DataManagerClient:
             symbol: Trading symbol
             parameters: Parameter key-value pairs
             metadata: Additional metadata
+            existing: The stored document the change is based on, None for a first save
 
         Returns:
             Configuration ID or None on failure
+
+        Raises:
+            ConfigConflictError: another write came first; nothing was saved
         """
         try:
-            now = datetime.now(UTC)
-
-            # Get existing config to check version
-            existing = await self.get_symbol_config(strategy_id, symbol)
-
-            doc = {
-                "strategy_id": strategy_id,
-                "symbol": symbol,
-                "parameters": parameters,
-                "updated_at": now,
-                "metadata": metadata,
-            }
-
-            if existing:
-                doc["version"] = existing.get("version", 1) + 1
-                doc["created_at"] = existing.get("created_at", now)
-            else:
-                doc["version"] = 1
-                doc["created_at"] = now
-
-            # Use upsert operation
-            result = await self._client.update(
-                database="mongodb",
-                collection="strategy_configs_symbol",
-                filter={"strategy_id": strategy_id, "symbol": symbol},
-                data=doc,
-                upsert=True,
+            saved = await self._save_config(
+                "strategy_configs_symbol",
+                {"strategy_id": strategy_id, "symbol": symbol, "side": None},
+                parameters,
+                metadata,
+                existing,
             )
-
-            if result.get("updated_count", 0) > 0 or result.get("upserted", False):
-                self._logger.info(f"Upserted symbol config for {strategy_id}/{symbol}")
-                return f"{strategy_id}:{symbol}"
-            else:
-                self._logger.warning(
-                    f"No changes made to symbol config for {strategy_id}/{symbol}"
-                )
-                return None
-
+        except ConfigConflictError:
+            raise
         except Exception as e:
             self._logger.error(
                 f"Error upserting symbol config for {strategy_id}/{symbol}: {e}"
             )
             return None
+        if not saved:
+            self._logger.warning(
+                f"No changes made to symbol config for {strategy_id}/{symbol}"
+            )
+            return None
+        self._logger.info(f"Upserted symbol config for {strategy_id}/{symbol}")
+        return f"{strategy_id}:{symbol}"
 
     async def delete_global_config(self, strategy_id: str) -> bool:
         """

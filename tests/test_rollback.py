@@ -15,6 +15,7 @@ from strategies.services.config_manager import StrategyConfigManager
 def mock_mongodb_client():
     client = MagicMock()
     client.is_connected = True
+    client.get_global_config = AsyncMock(return_value={"version": 3})
     client.data_manager_client = AsyncMock()
     return client
 

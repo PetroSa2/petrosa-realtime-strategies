@@ -25,6 +25,7 @@ from strategies.market_logic.defaults import (
     validate_parameters,
 )
 from strategies.models.strategy_config import StrategyConfig, StrategyConfigAudit
+from strategies.services.data_manager_client import ConfigConflictError
 from strategies.utils.metrics import initialize_metrics
 
 logger = logging.getLogger(__name__)
@@ -40,6 +41,14 @@ RUNTIME_MAX_AGE_SECONDS = 900.0
 RUNTIME_STARTUP_SECONDS = 30.0
 
 AUDIT_FAILED_MSG = "Configuration changed but audit record could not be written"
+NOT_SWITCHED_ON_MSG = (
+    "Settings saved, but the strategy was not switched on: a pause came first"
+)
+ON_NOT_CONFIRMED_MSG = (
+    "Settings saved, but it is not confirmed that the strategy is switched on"
+)
+STATE_NOT_READ_MSG = "Nothing saved: the state of the strategy could not be read"
+PAUSE_SAVED_MSG = "The pause itself is saved: the strategy is switched off"
 
 
 class StrategyConfigManager:
@@ -661,6 +670,15 @@ class StrategyConfigManager:
         # Only return if we found env vars (not empty dict)
         return env_params if env_params else {}
 
+    async def _read_stored_config(
+        self, strategy_id: str, symbol: str | None
+    ) -> dict[str, Any] | None:
+        if not await self._ensure_store_connected():
+            return None
+        if symbol:
+            return await self.mongodb_client.get_symbol_config(strategy_id, symbol)
+        return await self.mongodb_client.get_global_config(strategy_id)
+
     async def set_config(
         self,
         strategy_id: str,
@@ -669,6 +687,7 @@ class StrategyConfigManager:
         symbol: str | None = None,
         reason: str | None = None,
         validate_only: bool = False,
+        expected_version: int | None = None,
     ) -> tuple[bool, StrategyConfig | None, list[str]]:
         """
         Set strategy configuration.
@@ -680,6 +699,7 @@ class StrategyConfigManager:
             symbol: Trading symbol (None for global)
             reason: Reason for the change
             validate_only: If True, only validate without saving
+            expected_version: Save only over this stored version (0: nothing stored)
 
         Returns:
             Tuple of (success, config, errors)
@@ -692,28 +712,41 @@ class StrategyConfigManager:
         if validate_only:
             return True, None, []
 
-        if "enabled" in parameters:
-            lifecycle_state = "running" if parameters["enabled"] else "paused"
+        # A pause is stored before the settings, so it holds when their save loses. Switching
+        # on comes after them, so a save that lost never switches a strategy on (#315).
+        switch_on = bool(parameters.get("enabled"))
+        pause_saved: list[str] = []
+        state_before = None
+        if switch_on:
+            try:
+                state_before = await self._state_to_switch_on(strategy_id, changed_by)
+            except Exception as e:
+                logger.error("State of %s not read: %s", strategy_id, e)
+                return False, None, [STATE_NOT_READ_MSG]
+        elif "enabled" in parameters:
             ok, _, _ = await self.set_lifecycle_state(
-                strategy_id, lifecycle_state, changed_by, reason
+                strategy_id, "paused", changed_by, reason
             )
             if not ok:
                 return False, None, ["Lifecycle state could not be saved"]
+            pause_saved = [PAUSE_SAVED_MSG]
 
         if not await self._ensure_store_connected():
-            return False, None, ["config store (data-manager) not connected"]
+            return (
+                False,
+                None,
+                ["config store (data-manager) not connected", *pause_saved],
+            )
 
         try:
             # Get existing config for version increment
-            existing_config = None
-            if symbol:
-                existing_config = await self.mongodb_client.get_symbol_config(
-                    strategy_id, symbol
-                )
-            else:
-                existing_config = await self.mongodb_client.get_global_config(
-                    strategy_id
-                )
+            existing_config = await self._read_stored_config(strategy_id, symbol)
+
+            if (
+                expected_version is not None
+                and (existing_config or {}).get("version", 0) != expected_version
+            ):
+                raise ConfigConflictError
 
             # Create new config
             version = (existing_config.get("version", 0) + 1) if existing_config else 1
@@ -740,15 +773,15 @@ class StrategyConfigManager:
 
             if symbol:
                 config_id = await self.mongodb_client.upsert_symbol_config(
-                    strategy_id, symbol, parameters, metadata
+                    strategy_id, symbol, parameters, metadata, existing_config
                 )
             else:
                 config_id = await self.mongodb_client.upsert_global_config(
-                    strategy_id, parameters, metadata
+                    strategy_id, parameters, metadata, existing_config
                 )
 
             if not config_id:
-                return False, None, ["Failed to save configuration"]
+                return False, None, ["Failed to save configuration", *pause_saved]
 
             # Create audit record
             audit = StrategyConfigAudit(
@@ -790,7 +823,14 @@ class StrategyConfigManager:
 
             if not audit_id:
                 self._record_audit_failure(strategy_id, symbol)
-                return False, None, [AUDIT_FAILED_MSG]
+                return False, None, [AUDIT_FAILED_MSG, *pause_saved]
+
+            if switch_on:
+                not_on = await self._switch_on(
+                    strategy_id, state_before, changed_by, reason
+                )
+                if not_on:
+                    return False, None, [not_on]
 
             # Record configuration change metric
             metrics = initialize_metrics()
@@ -805,9 +845,79 @@ class StrategyConfigManager:
 
             return True, new_config, []
 
+        except ConfigConflictError as e:
+            logger.warning(
+                "Config of %s not saved: another write came first", strategy_id
+            )
+            # The stored settings are newer than the cached ones.
+            self._cache.pop(self._make_cache_key(strategy_id, symbol), None)
+            self._lifecycle_cache.pop(strategy_id, None)
+            self._runtime_changed(strategy_id)
+            return False, None, [str(e), *pause_saved]
         except Exception as e:
             logger.error(f"Error setting config: {e}")
-            return False, None, [str(e)]
+            return False, None, [str(e), *pause_saved]
+
+    async def _read_settings_now(
+        self, strategy_id: str
+    ) -> tuple[dict[str, Any] | None, dict[str, Any] | None]:
+        """State and settings as stored, past the cache; raises when a read fails.
+
+        ``get_lifecycle_state`` answers None for a failed read too, and can hand out a read
+        that began before a pause.
+        """
+        if not await self._ensure_store_connected():
+            raise ConnectionError("data-manager is not available")
+        state, document = await self.mongodb_client.read_strategy_settings(strategy_id)
+        self._set_lifecycle_cache(strategy_id, state)
+        return state, document
+
+    async def _state_to_switch_on(
+        self, strategy_id: str, changed_by: str
+    ) -> dict[str, Any] | None:
+        """The stored state before the save; None means that only the settings decide.
+
+        A strategy that is off only in its settings is paused first. Else the saved settings
+        would switch it on before their audit record is stored.
+        """
+        state, document = await self._read_settings_now(strategy_id)
+        stored = (document or {}).get("parameters") or {}
+        if state or stored.get("enabled", True):
+            return state
+        ok, _, _ = await self.set_lifecycle_state(
+            strategy_id, "paused", changed_by, "off in its settings"
+        )
+        if not ok:
+            raise ConnectionError("the pause in the settings could not be kept")
+        return (await self._read_settings_now(strategy_id))[0]
+
+    async def _switch_on(
+        self,
+        strategy_id: str,
+        state_before: dict[str, Any] | None,
+        changed_by: str,
+        reason: str | None,
+    ) -> str | None:
+        """Switch on, unless a pause landed during the save; the answer says why it is not on."""
+        try:
+            current, _ = await self._read_settings_now(strategy_id)
+        except Exception as e:
+            logger.error("State of %s not read after its save: %s", strategy_id, e)
+            return ON_NOT_CONFIRMED_MSG
+        if not current or current.get("state") == "running":
+            return None  # without a stored state the saved settings switch it on
+        if current != state_before:
+            logger.warning("%s not switched on: it was paused meanwhile", strategy_id)
+            return NOT_SWITCHED_ON_MSG
+        # shortcut: a pause between this read and the write is replaced, until data-manager
+        # offers a conditional state write.
+        ok, state, _ = await self.set_lifecycle_state(
+            strategy_id, "running", changed_by, reason
+        )
+        # Refused because a pause that had run out was resumed just now: it is on.
+        if ok or (state or {}).get("state") == "running":
+            return None
+        return ON_NOT_CONFIRMED_MSG
 
     def _record_audit_failure(self, strategy_id: str, symbol: str | None) -> None:
         """Count and log a config change whose audit row was not written (#302)."""
@@ -844,6 +954,7 @@ class StrategyConfigManager:
         """
         # Determine configuration to restore
         config_to_restore = None
+        expected_version = None
         scope = f"symbol {symbol}" if symbol else "global settings"
 
         if rollback_id:
@@ -873,7 +984,10 @@ class StrategyConfigManager:
                     ],
                 )
         else:
-            # Default to previous
+            # Default to previous. That is only right while the version read here, before the
+            # history, is the stored one (#315).
+            current = await self._read_stored_config(strategy_id, symbol)
+            expected_version = (current or {}).get("version", 0)
             config_to_restore = await self.get_previous_config(strategy_id, symbol)
             if not config_to_restore:
                 return (
@@ -903,6 +1017,7 @@ class StrategyConfigManager:
             changed_by=changed_by,
             symbol=symbol,
             reason=rollback_reason,
+            expected_version=expected_version,
         )
 
         # Explicit cache invalidation on success
